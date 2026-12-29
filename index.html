@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>织境 · Loom 2028</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Minimal Precision Topbar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+              <rect x="2.5" y="2.5" width="19" height="19" rx="5.5" stroke="currentColor" stroke-width="1.9" />
+              <path d="M7.2 15.5L12 7.5L16.8 15.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+              <circle cx="12" cy="14.6" r="1.9" fill="currentColor" />
+            </svg>
+          </span>
+          <span class="brand-name">织境</span>
+          <span class="brand-year tabular">2028</span>
+        </div>
+
+        <nav class="view-tabs" aria-label="主工作区切换">
+          <button type="button" class="view-tab is-active" data-view="canvas">画布</button>
+          <button type="button" class="view-tab" data-view="graph">
+            记忆图谱
+            <span class="tab-count tabular" id="graph-edge-count">0</span>
+          </button>
+          <button type="button" class="view-tab" data-view="capsules">
+            胶囊库
+            <span class="tab-count tabular" id="capsule-count">0</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="topbar-right">
+        <button type="button" class="icon-btn" id="btn-toggle-memory" aria-pressed="false" title="展开/收起左侧记忆快录与脉冲">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="6" cy="12" r="2.5" />
+            <circle cx="18" cy="6.5" r="2.5" />
+            <circle cx="18" cy="17.5" r="2.5" />
+            <path d="M8.3 11L15.7 7.5M8.3 13L15.7 16.5" stroke-linecap="round" />
+          </svg>
+          <span>记忆</span>
+        </button>
+
+        <button type="button" class="engine-pill" id="btn-open-engine" title="WebGPU 端侧模型与引擎控制台">
+          <span class="status-dot" id="engine-status-dot"></span>
+          <span class="engine-pill-label" id="engine-pill-label">WebGPU 检测中…</span>
+        </button>
+
+        <button type="button" class="icon-btn" id="btn-toggle-inspector" aria-pressed="false" title="展开/收起底层 A2UI 与 WebMCP 透视镜">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <rect x="3" y="4" width="18" height="16" rx="2.5" />
+            <line x1="15" y1="4" x2="15" y2="20" />
+          </svg>
+          <span>透视镜</span>
+        </button>
+
+        <button type="button" class="icon-btn icon-only" id="btn-toggle-theme" title="切换明暗主题" aria-label="切换明暗主题">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="12" cy="12" r="4.5" />
+            <path d="M12 2.5v2M12 19.5v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2.5 12h2M19.5 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Focus-First Workspace (Side panels collapsed by default for clean breathing room) -->
+    <div class="workspace memory-collapsed inspector-collapsed" id="workspace-grid">
+      <!-- Left Drawer: Bi-Temporal Memory Pulse -->
+      <aside class="sidebar-left" id="memory-panel" aria-label="个人记忆边栏">
+        <div class="rail-section">
+          <div class="rail-head">
+            <span class="rail-title">双时间认知脉冲</span>
+            <button type="button" class="link-btn" id="btn-jump-graph">全屏时间轴 →</button>
+          </div>
+          <div class="mini-graph-card" id="mini-graph-wrap" title="点击展开全屏双时间记忆图谱">
+            <canvas id="mini-graph-canvas"></canvas>
+            <div class="mini-graph-stats tabular" id="mini-graph-stats">加载中…</div>
+          </div>
+        </div>
+
+        <div class="rail-section">
+          <div class="rail-head">
+            <span class="rail-title">快录事实（冲突自动退位）</span>
+          </div>
+          <form class="fact-ingest-form" id="fact-ingest-form">
+            <textarea
+              id="fact-ingest-input"
+              rows="2"
+              placeholder="如：预算上限调到 5800 元；后期改用 DaVinci…"
+            ></textarea>
+            <div class="fact-ingest-actions">
+              <span class="hint-micro">同维度旧事实自动标为退位</span>
+              <button type="submit" class="btn-primary btn-sm">写入图谱</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="rail-section rail-scroll">
+          <div class="rail-head">
+            <span class="rail-title">当下生效</span>
+            <span class="rail-badge tabular" id="active-mem-badge">0</span>
+          </div>
+          <ul class="memory-feed" id="active-memory-list"></ul>
+
+          <div class="rail-head rail-head-spaced">
+            <span class="rail-title">已退位历史</span>
+            <span class="rail-badge badge-amber tabular" id="superseded-mem-badge">0</span>
+          </div>
+          <ul class="memory-feed is-superseded" id="superseded-memory-list"></ul>
+        </div>
+      </aside>
+
+      <!-- Center Main Stage -->
+      <main class="stage">
+        <!-- View 1: Malleable Canvas -->
+        <section class="stage-view is-active" id="view-canvas" aria-label="可塑画布">
+          <!-- Compact Surface Switcher (only prominent when managing surfaces) -->
+          <div class="surface-strip" id="surface-strip">
+            <div class="surface-tabs" id="surface-tabs"></div>
+            <div class="surface-actions">
+              <button type="button" class="btn-ghost btn-sm" id="btn-pin-current" title="将当前微应用保存到胶囊库">存为胶囊</button>
+              <button type="button" class="btn-ghost btn-sm is-danger" id="btn-dissolve-current" title="关闭并销毁当前临时微应用">用完即焚</button>
+            </div>
+          </div>
+
+          <div class="canvas-scroll" id="canvas-scroll">
+            <!-- Empty Landing -->
+            <div class="welcome-empty" id="welcome-empty" hidden>
+              <p class="eyebrow">LOOM 2028 · 意图即软件</p>
+              <h1>不用找 App。<br />说一句想做的事，界面当场为你长出来。</h1>
+              <p class="welcome-lead">
+                在下方输入你的决策、预算、排期或工作流需求，织境会自动结合你的最新记忆，即时生成能直接操作的微应用。
+              </p>
+            </div>
+
+            <!-- Live A2UI Surface Mount -->
+            <div class="surface-host" id="surface-host"></div>
+
+            <!-- Clean, Single-Line In-Place Morph Bar -->
+            <div class="morph-bar" id="morph-bar" hidden>
+              <form class="morph-form" id="morph-form">
+                <span class="morph-badge">原位改造</span>
+                <input
+                  type="text"
+                  id="morph-input"
+                  placeholder="觉得哪里不顺手？直接说“加个预算红线 / 换成雷达图 / 加个专注计时器”…"
+                  autocomplete="off"
+                />
+                <button type="submit" class="btn-subtle btn-sm">变形</button>
+              </form>
+              <div class="morph-presets" id="morph-presets">
+                <button type="button" class="chip-sm" data-morph-preset="加一个预算红线滑块，上限设为 5500">＋ 预算红线</button>
+                <button type="button" class="chip-sm" data-morph-preset="加一个多维雷达图">＋ 雷达图</button>
+                <button type="button" class="chip-sm" data-morph-preset="加一个 40 分钟专注计时器">＋ 专注计时</button>
+                <button type="button" class="chip-sm" data-morph-preset="把清单转成阶段时间轴">⇄ 时间轴</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Clean Floating Command Dock -->
+          <div class="intent-dock">
+            <div class="intent-dock-inner">
+              <form class="intent-form" id="intent-form">
+                <span class="intent-prompt-icon" aria-hidden="true">⌘</span>
+                <input
+                  type="text"
+                  id="intent-input"
+                  placeholder="告诉我你想解决什么，立刻为你织出小工具…（Ctrl+K）"
+                  autocomplete="off"
+                />
+                <button type="submit" class="btn-primary" id="btn-weave">织出界面</button>
+              </form>
+              <div class="intent-presets" aria-label="一键体验场景">
+                <span class="presets-caption">试试：</span>
+                <button type="button" class="intent-chip" data-intent="帮我对比继续用 RTX 4060 Laptop、升级 RTX 5070 Ti 16GB 和二手雷电显卡坞，按显存和预算算权重">算力决策</button>
+                <button type="button" class="intent-chip" data-intent="把这周准备做的 Blender 3D 战斗短片拆成里程碑和风险清单">短片排期</button>
+                <button type="button" class="intent-chip" data-intent="规划我的 6500 元硬件与创作预算分配">预算沙盘</button>
+                <button type="button" class="intent-chip" data-intent="给我搭一个贴合我当前习惯的专注工作流和复盘仪表盘">专注计时</button>
+                <button type="button" class="intent-chip" data-intent="对比去云南大理、去北海道和去新疆伊犁秋游，怎么选最划算">旅行对比</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 2: Bi-Temporal Memory Graph & Time Machine -->
+        <section class="stage-view" id="view-graph" aria-label="双时间记忆图谱">
+          <div class="graph-toolbar">
+            <div class="time-machine">
+              <div class="time-machine-top">
+                <span class="rail-title">认知时间旅行轴</span>
+                <div class="time-readout">
+                  <span class="time-date tabular" id="time-travel-date">2026-12-29</span>
+                  <span class="time-summary tabular" id="time-travel-stats">0 生效 · 0 退位</span>
+                </div>
+              </div>
+              <div class="time-slider-row">
+                <button type="button" class="btn-subtle btn-sm" id="btn-time-replay">▶ 回放演进</button>
+                <input type="range" id="time-travel-slider" min="0" max="10" step="1" value="10" />
+                <button type="button" class="btn-ghost btn-sm" id="btn-time-now">回到今天</button>
+              </div>
+            </div>
+
+            <form class="graph-search-form" id="graph-search-form">
+              <input type="text" id="graph-search-input" placeholder="搜索记忆节点…" autocomplete="off" />
+              <button type="submit" class="btn-subtle btn-sm">聚焦</button>
+            </form>
+          </div>
+
+          <div class="graph-stage-wrap">
+            <canvas id="full-graph-canvas"></canvas>
+
+            <div class="graph-legend">
+              <span><i class="leg-line is-active"></i>生效事实</span>
+              <span><i class="leg-line is-superseded"></i>已退位旧事实</span>
+              <span>拖拽调整位置 · 滚轮缩放 · 点击连线看演进</span>
+            </div>
+
+            <div class="graph-detail-card" id="graph-detail-card" hidden>
+              <div class="detail-head">
+                <span class="detail-badge" id="detail-status-badge">生效中</span>
+                <button type="button" class="icon-close" id="btn-close-detail" aria-label="关闭详情">×</button>
+              </div>
+              <h3 id="detail-title">事实详情</h3>
+              <p id="detail-summary"></p>
+              <dl class="detail-meta tabular" id="detail-meta"></dl>
+              <div class="detail-actions">
+                <button type="button" class="btn-subtle btn-sm" id="btn-weave-from-memory">围绕此记忆织出工具</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 3: Capsules Library -->
+        <section class="stage-view" id="view-capsules" aria-label="个人胶囊库">
+          <div class="capsules-header">
+            <div>
+              <h2>个人胶囊库</h2>
+              <p>你存下来的动态微应用都会收在这里，随时一键打开、继续改造或导出 A2UI JSON。</p>
+            </div>
+            <div class="capsules-header-actions">
+              <button type="button" class="btn-ghost btn-sm" id="btn-clear-blank" title="清空内置演示记忆，从空白开始记录你自己的信息">清空为空白大脑</button>
+              <button type="button" class="btn-subtle btn-sm" id="btn-reset-demo">恢复演示数据</button>
+            </div>
+          </div>
+          <div class="capsules-grid" id="capsules-grid"></div>
+        </section>
+      </main>
+
+      <!-- Right Drawer: 2028 Glass-Box Protocol Inspector (Collapsed by default) -->
+      <aside class="inspector" id="inspector-panel" aria-label="底层协议透视镜">
+        <div class="inspector-tabs">
+          <button type="button" class="insp-tab is-active" data-insp="a2ui">A2UI 流</button>
+          <button type="button" class="insp-tab" data-insp="webmcp">WebMCP</button>
+          <button type="button" class="insp-tab" data-insp="telemetry">遥测</button>
+        </div>
+
+        <!-- Inspector Pane 1: A2UI Stream & Live JSON Patch Editor -->
+        <div class="insp-pane is-active" id="insp-a2ui">
+          <div class="insp-subhead">
+            <span>协议帧日志（NDJSON）</span>
+            <button type="button" class="link-btn" id="btn-open-json-editor">改 JSON 热更新</button>
+          </div>
+          <div class="json-live-editor" id="json-live-editor" hidden>
+            <textarea id="surface-json-textarea" spellcheck="false" rows="12"></textarea>
+            <div class="json-editor-actions">
+              <span class="hint-micro" id="json-editor-msg">编辑 JSON 立即驱动画布</span>
+              <div>
+                <button type="button" class="btn-ghost btn-sm" id="btn-cancel-json">收起</button>
+                <button type="button" class="btn-primary btn-sm" id="btn-apply-json">热更新</button>
+              </div>
+            </div>
+          </div>
+          <div class="wire-log" id="wire-log"></div>
+        </div>
+
+        <!-- Inspector Pane 2: WebMCP Tool Registry & Live Invoker -->
+        <div class="insp-pane" id="insp-webmcp">
+          <div class="insp-banner" id="webmcp-status-banner">
+            正在检测浏览器原生 <code>navigator.modelContext</code>…
+          </div>
+          <div class="webmcp-tools" id="webmcp-tools-list"></div>
+          <div class="insp-subhead">
+            <span>Agent 调用审计日志</span>
+          </div>
+          <div class="webmcp-log" id="webmcp-call-log"></div>
+        </div>
+
+        <!-- Inspector Pane 3: WebGPU Telemetry & Hybrid Retrieval Breakdown -->
+        <div class="insp-pane" id="insp-telemetry">
+          <div class="telemetry-cards" id="telemetry-cards"></div>
+          <div class="insp-subhead">
+            <span>最近一次记忆召回拆解</span>
+          </div>
+          <div class="retrieval-trace" id="retrieval-trace"></div>
+          <div class="insp-subhead" id="thinking-header" hidden>
+            <span>模型思维链（&lt;think&gt;）</span>
+          </div>
+          <pre class="thinking-box" id="thinking-box" hidden></pre>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- WebGPU & Tri-Track AI Engine Modal -->
+  <div class="modal-backdrop" id="engine-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="engine-modal-title">
+      <div class="modal-head">
+        <div>
+          <span class="a2ui-eyebrow">LOCAL-FIRST NEURAL RUNTIME</span>
+          <h2 id="engine-modal-title">端侧 WebGPU 与引擎控制台</h2>
+        </div>
+        <button type="button" class="icon-close" id="btn-close-engine" aria-label="关闭控制台">×</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="hw-grid" id="hw-probe-grid"></div>
+
+        <section class="engine-card">
+          <div class="engine-card-head">
+            <div>
+              <h3>① 本地中文语义向量引擎（Transformers.js v3.8）</h3>
+              <p>在后台线程加载 <code>Xenova/bge-small-zh-v1.5</code>（约 23 MB，自动缓存），让记忆图谱用真实 512 维语义向量检索。</p>
+            </div>
+            <span class="status-chip" id="embed-state-chip">未加载</span>
+          </div>
+          <div class="engine-controls-row">
+            <label class="inline-field">
+              <span>下载源</span>
+              <select id="embed-mirror-select">
+                <option value="https://huggingface.co/">HuggingFace 官方源</option>
+                <option value="https://hf-mirror.com/">HF-Mirror 国内加速源</option>
+              </select>
+            </label>
+            <button type="button" class="btn-primary btn-sm" id="btn-load-embed">拉起本地 BGE 中文向量模型</button>
+          </div>
+          <div class="progress-wrap" id="embed-progress-wrap" hidden>
+            <div class="progress-bar"><div id="embed-progress-fill"></div></div>
+            <div class="progress-text tabular" id="embed-progress-text">准备中…</div>
+          </div>
+        </section>
+
+        <section class="engine-card">
+          <div class="engine-card-head">
+            <div>
+              <h3>② 界面生成引擎（三轨无缝切换）</h3>
+              <p>默认 0 秒响应开箱即用；可一键在本机显卡上启动 WebGPU 开源大模型，或接入你自己的 API / Ollama。</p>
+            </div>
+            <span class="status-chip is-active" id="gen-mode-chip">极速神经符号引擎</span>
+          </div>
+
+          <div class="mode-selector">
+            <button type="button" class="mode-btn is-selected" data-gen-mode="instant">
+              <strong>极速本地引擎</strong>
+              <span>0 秒响应 · 零下载</span>
+            </button>
+            <button type="button" class="mode-btn" data-gen-mode="webllm">
+              <strong>本机 WebGPU 大模型</strong>
+              <span>Qwen2.5 / Qwen3.5</span>
+            </button>
+            <button type="button" class="mode-btn" data-gen-mode="api">
+              <strong>外接 API / Ollama</strong>
+              <span>DeepSeek / OpenAI</span>
+            </button>
+          </div>
+
+          <div class="sub-panel" id="panel-webllm" hidden>
+            <div class="engine-controls-row">
+              <label class="inline-field flex-1">
+                <span>选择 WebGPU 量化模型（下载一次即缓存进浏览器）</span>
+                <select id="webllm-model-select"></select>
+              </label>
+              <button type="button" class="btn-primary btn-sm" id="btn-load-webllm">加载到本机显卡</button>
+            </div>
+            <div class="progress-wrap" id="webllm-progress-wrap" hidden>
+              <div class="progress-bar"><div id="webllm-progress-fill"></div></div>
+              <div class="progress-text tabular" id="webllm-progress-text">等待启动…</div>
+            </div>
+          </div>
+
+          <div class="sub-panel" id="panel-api" hidden>
+            <div class="api-form-grid">
+              <label class="inline-field">
+                <span>Base URL（OpenAI 兼容）</span>
+                <input type="text" id="api-endpoint-input" value="https://api.deepseek.com/v1" placeholder="https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1" />
+              </label>
+              <label class="inline-field">
+                <span>模型名称</span>
+                <input type="text" id="api-model-input" value="deepseek-chat" placeholder="deepseek-chat / qwen3:8b" />
+              </label>
+              <label class="inline-field">
+                <span>API Key（仅存本机，Ollama 可留空）</span>
+                <input type="password" id="api-key-input" placeholder="sk-…" autocomplete="off" />
+              </label>
+            </div>
+            <div class="engine-controls-row">
+              <span class="hint-micro">经本地 Node 代理转发，无 CORS 限制</span>
+              <button type="button" class="btn-primary btn-sm" id="btn-save-api">启用此模型</button>
+            </div>
+          </div>
+
+          <div class="chrome-ai-row" id="chrome-ai-row" hidden>
+            <span>检测到 Chrome 内置 Gemini Nano 可用：</span>
+            <button type="button" class="btn-subtle btn-sm" id="btn-enable-chrome-ai">下载并启用 Chrome 内置 AI</button>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
