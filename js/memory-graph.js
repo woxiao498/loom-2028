@@ -5,7 +5,7 @@
  *  - Valid time: validFrom .. validUntil (when true in reality)
  *  - Ingestion time: ingestedAt (when the agent learned it)
  *
- * When a contradicting fact arrives for the same (subject, predicateKey),
+ * When a contradicting fact arrives for the same (subject, scope, predicateKey),
  * the old edge is never deleted: it is retired (`status = 'superseded'`,
  * `validUntil = newFact.validFrom`, `supersededBy = newFact.id`), enabling
  * faithful time-travel queries and conflict-free grounding.
@@ -31,12 +31,56 @@ const PREDICATE_GROUPS = [
 
 export function normalizePredicateKey(predicate, objectLabel = '') {
   const combined = `${predicate} ${objectLabel}`;
+  if (/预算|budget/i.test(combined)) return 'budget_limit';
   for (const group of PREDICATE_GROUPS) {
     if (group.match.some((kw) => combined.includes(kw))) {
       return group.key;
     }
   }
   return String(predicate || '关联').trim().toLowerCase().replace(/\s+/g, '_');
+}
+
+export const SCOPE_LABELS = {
+  hardware: '硬件', travel: '旅行', study: '学习', home: '居家', daily: '生活',
+  focus: '专注', editing: '后期', ai: 'AI', unspecified: '未指定',
+};
+
+const domains = [
+  ['hardware', /硬件|电脑|主机|显卡|显存|笔记本|配件|外设|装机|算力|RTX|GPU|hardware/i],
+  ['travel', /旅行|旅游|行程|出游|出行|机票|酒店|秋游|度假|三亚|日本|云南|travel/i],
+  ['study', /学费|报班|课程|教材|学习预算|培训费/],
+  ['home', /装修|家具|房租|家装/],
+  ['daily', /生活费|生活预算|餐费|餐饮|日常开销/],
+];
+
+export function budgetScope(text) {
+  const matches = domains.filter(([, re]) => re.test(text));
+  return matches.length === 1 ? matches[0][0] : 'unspecified';
+}
+
+function scopeOf(key, text) {
+  if (key === 'budget_limit') return budgetScope(text);
+  return ({ focus_habit: 'focus', workflow_compositing: 'editing', ai_runtime: 'ai',
+    hardware_gpu: 'hardware', current_device: 'hardware', hardware_eval: 'hardware' })[key] || 'unspecified';
+}
+
+// Prefer currency/limit cues over unrelated model numbers and dates.
+export function budgetAmount(text) {
+  const s = String(text).replace(/(\d)[,，](?=\d{3}(?!\d))/g, '$1')
+    .replace(/\d+(?:\.\d+)?\s*(?:年|月|日|天|小时|分钟|GB|TB|MB|%)/gi, ' ');
+  const update = /预算|上限|红线|budget/i.test(s) &&
+    s.match(/(?:调到|改成|改为|调整为|调整到|提高到|降到|改至|下调至|设为)\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*(万)?/i);
+  const amount = update || s.match(/(?:预算(?:上限|红线)?|上限|红线|封顶|控制在|不超过|花销|花费|分配|budget)\s*(?:是|为|约|大概|大约|到|至|[:：])?\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*(万)?/i)
+    || s.match(/[¥￥]\s*(\d+(?:\.\d+)?)\s*(万)?/) || s.match(/(\d+(?:\.\d+)?)\s*(万)?\s*(?:元|块|rmb|cny)/i);
+  if (!amount) return null;
+  const value = Math.round(Number(amount[1]) * (amount[2] ? 1000000 : 100)) / 100;
+  return Number.isFinite(value) && value <= Number.MAX_SAFE_INTEGER ? value : null;
+}
+
+function slotValue(key, text) {
+  if (key === 'budget_limit') return budgetAmount(text);
+  if (key === 'focus_habit') return Number(String(text).match(/(\d{1,3})\s*分钟/)?.[1]) || null;
+  return null;
 }
 
 export function cosineSimilarity(a, b) {
@@ -293,7 +337,14 @@ export class BiTemporalMemoryGraph {
   constructor(initialState = null) {
     const seed = initialState || createSeedMemoryState();
     this.entities = new Map((seed.entities || []).map((e) => [e.id, { ...e }]));
-    this.edges = (seed.edges || []).map((e) => ({ ...e }));
+    this.edges = (seed.edges || []).map(e => {
+      // v1 labelled every budget "硬件预算上限". Prefer the user's original words.
+      const text = e.summary || e.episode || this.entities.get(e.target)?.label || '';
+      const scope = e.scope || scopeOf(e.predicateKey, text);
+      const predicate = !e.scope && e.predicateKey === 'budget_limit' && e.predicate === '硬件预算上限'
+        ? SCOPE_LABELS[scope] + '预算上限' : e.predicate;
+      return { ...e, scope, predicate, value: e.value ?? slotValue(e.predicateKey, text) };
+    });
     this.embeddingMode = 'lexical_fallback';
     this.lastRetrievalTrace = [];
   }
@@ -341,25 +392,51 @@ export class BiTemporalMemoryGraph {
     confidence = 0.92,
     predicateKey = null,
     embedding = null,
-  }) {
+    scope = null,
+    value = null,
+  }, { replaceId, coexist = false } = {}) {
+    const pKey = predicateKey || normalizePredicateKey(predicate, objectLabel);
+    const text = summary || `${predicate} ${objectLabel}`;
+    scope ||= scopeOf(pKey, `${text} ${predicate} ${objectLabel}`);
+    value ??= slotValue(pKey, text) ?? slotValue(pKey, objectLabel);
+    const current = this.edges.filter(e => e.status === 'active' && e.predicateKey === pKey &&
+      this.entities.get(e.source)?.label.toLowerCase() === subjectLabel.trim().toLowerCase());
+    const numeric = ['budget_limit', 'focus_habit'].includes(pKey);
+    const exact = current.filter(e => e.scope === scope && (!numeric || value == null || e.value != null));
+    const duplicate = exact.find(e => e.summary === text);
+    if (duplicate) return { edge: duplicate, supersededEdges: [], duplicate: true,
+      subject: this.entities.get(duplicate.source), object: this.entities.get(duplicate.target) };
+
+    // Unknown or mixed domains never retire a record based on similarity alone.
+    const ambiguous = scope === 'unspecified' ? current : exact;
+    const singleValue = ['budget_limit', 'focus_habit', 'workflow_compositing', 'ai_runtime'].includes(pKey);
+    const certain = scope !== 'unspecified' && singleValue && exact.length === 1 &&
+      (!numeric || value != null);
+    let replace = certain && !coexist ? exact[0] : null;
+    if (replaceId) {
+      replace = ambiguous.find(e => e.id === replaceId);
+      if (!replace) throw new Error('待替代的记忆已变化，请重新确认');
+      if (scope === 'unspecified') scope = replace.scope;
+    } else if (!coexist && !certain && ambiguous.length && (singleValue || ambiguous.some(e =>
+      lexicalSimilarity(text, e.summary) > 0.42 || cosineSimilarity(embedding, e.embedding) > 0.8))) {
+      const similarity = e => Math.max(lexicalSimilarity(text, e.summary), cosineSimilarity(embedding, e.embedding));
+      return { pending: [...ambiguous].sort((a, b) => similarity(b) - similarity(a)) };
+    }
+    if (replace && replace.validFrom > validFrom) throw new Error('新事实早于当前记录，不能倒置有效时间');
+    if (pKey === 'budget_limit' && value != null) {
+      predicate = `${SCOPE_LABELS[scope] || scope}预算上限`;
+      objectLabel = `${predicate} ¥${value.toLocaleString('zh-CN')}`;
+    }
     const subj = this.upsertEntity(subjectLabel, subjectType, validFrom);
     const obj = this.upsertEntity(objectLabel, objectType, validFrom);
-    const pKey = predicateKey || normalizePredicateKey(predicate, objectLabel);
     const edgeId = `mem_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 
     const supersededEdges = [];
-    for (const edge of this.edges) {
-      if (
-        edge.status === 'active' &&
-        edge.source === subj.id &&
-        edge.predicateKey === pKey &&
-        edge.target !== obj.id
-      ) {
-        edge.status = 'superseded';
-        edge.validUntil = validFrom;
-        edge.supersededBy = edgeId;
-        supersededEdges.push(edge);
-      }
+    if (replace) {
+      replace.status = 'superseded';
+      replace.validUntil = validFrom;
+      replace.supersededBy = edgeId;
+      supersededEdges.push(replace);
     }
 
     const newEdge = {
@@ -368,6 +445,8 @@ export class BiTemporalMemoryGraph {
       target: obj.id,
       predicate,
       predicateKey: pKey,
+      scope,
+      value,
       summary: summary || `${subj.label} · ${predicate} → ${obj.label}`,
       validFrom,
       validUntil: null,
@@ -417,9 +496,11 @@ export class BiTemporalMemoryGraph {
    */
   retrieveHybrid(query, { queryEmbedding = null, asOfDate = null, topK = 4, includeSuperseded = false } = {}) {
     const snap = this.getSnapshotAt(asOfDate);
-    const candidates = includeSuperseded
+    const queryScope = budgetScope(query);
+    const candidates = (includeSuperseded
       ? snap.edges
-      : snap.edges.filter((e) => e.viewStatus === 'active');
+      : snap.edges.filter((e) => e.viewStatus === 'active'))
+      .filter(e => e.predicateKey !== 'budget_limit' || queryScope === 'unspecified' || queryScope === e.scope);
 
     const hasNeural = Boolean(queryEmbedding && candidates.some((e) => Array.isArray(e.embedding) && e.embedding.length === queryEmbedding.length));
     this.embeddingMode = hasNeural ? 'bge_webgpu_512d' : 'lexical_fallback';
@@ -452,7 +533,9 @@ export class BiTemporalMemoryGraph {
       const ageDays = Math.max(0, (Date.now() - Date.parse(edge.validFrom || '2026-10-01')) / 86400000);
       const recencyScore = Math.exp(-ageDays / 120);
 
-      const finalScore = semanticBlend * 0.72 + hopScore * 0.14 + recencyScore * 0.14;
+      const slotMatch = (edge.predicateKey === 'budget_limit' && queryScope !== 'unspecified') ||
+        (edge.predicateKey === 'focus_habit' && /专注|心流|番茄|计时/.test(query));
+      const finalScore = Math.min(1, semanticBlend * 0.72 + hopScore * 0.14 + recencyScore * 0.14 + (slotMatch ? 0.36 : 0));
       return {
         edge,
         sourceLabel: srcLabel,
@@ -480,13 +563,15 @@ export class BiTemporalMemoryGraph {
     const today = new Date().toISOString().slice(0, 10);
 
     // Budget update detection
-    const budgetMatch = raw.match(/预算[^0-9]*([0-9][0-9,]{2,6})/);
-    if (budgetMatch) {
-      const amount = Number(budgetMatch[1].replace(/,/g, ''));
+    const amount = budgetAmount(raw);
+    if (/预算|budget/i.test(raw) && amount != null) {
+      const scope = budgetScope(raw);
       return {
         subjectLabel: '我（个人认知核心）',
         subjectType: 'self',
-        predicate: '硬件预算上限',
+        predicate: `${SCOPE_LABELS[scope]}预算上限`,
+        scope,
+        value: amount,
         predicateKey: 'budget_limit',
         objectLabel: `预算上限 ¥${amount.toLocaleString('zh-CN')}`,
         objectType: 'preference',
@@ -497,7 +582,7 @@ export class BiTemporalMemoryGraph {
     }
 
     // Focus/Pomodoro update detection
-    const focusMatch = raw.match(/(\d{1,2})\s*分钟.*(专注|番茄|心流)/) || raw.match(/(专注|番茄|心流)[^0-9]*(\d{1,2})\s*分钟/);
+    const focusMatch = raw.match(/(\d{1,3})\s*分钟.*(专注|番茄|心流)/) || raw.match(/(专注|番茄|心流)[^0-9]*(\d{1,3})\s*分钟/);
     if (focusMatch) {
       const mins = focusMatch[1].match(/\d/) ? focusMatch[1] : focusMatch[2];
       return {
@@ -505,6 +590,8 @@ export class BiTemporalMemoryGraph {
         subjectType: 'self',
         predicate: '专注节拍偏好',
         predicateKey: 'focus_habit',
+        scope: 'focus',
+        value: Number(mins),
         objectLabel: `${mins} 分钟专注节拍`,
         objectType: 'preference',
         summary: raw,

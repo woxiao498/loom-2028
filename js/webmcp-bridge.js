@@ -7,14 +7,15 @@
  * when available, while providing an identical in-app execution inspector today.
  */
 
-import { setByPointer } from './a2ui-engine.js';
+import { localPath } from './a2ui-engine.js';
 
 export class WebMCPBridge {
-  constructor({ engine, memoryGraph, onSurfaceMutated, onMemoryMutated }) {
+  constructor({ engine, memoryGraph, onSurfaceMutated, onMemoryMutated, writeFact }) {
     this.engine = engine;
     this.memoryGraph = memoryGraph;
     this.onSurfaceMutated = onSurfaceMutated;
     this.onMemoryMutated = onMemoryMutated;
+    this.writeFact = writeFact;
     this.tools = new Map();
     this.callLog = [];
     this.nativeSupported = Boolean(typeof navigator !== 'undefined' && navigator.modelContext?.registerTool);
@@ -48,6 +49,7 @@ export class WebMCPBridge {
           matches: hits.map((h) => ({
             id: h.edge.id,
             summary: h.edge.summary,
+            scope: h.edge.scope,
             validFrom: h.edge.validFrom,
             score: h.score,
           })),
@@ -57,7 +59,7 @@ export class WebMCPBridge {
 
     this.register({
       name: 'loom_ingest_bitemporal_fact',
-      description: '写入一条新的个人事实，若与同主体同维度旧事实冲突，自动将旧事实标记为 Superseded 退位。',
+      description: '写入个人事实，同领域更新保留历史，模糊冲突需确认。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -68,7 +70,8 @@ export class WebMCPBridge {
       sampleArgs: { fact: '硬件升级预算上限调整为 7200 元' },
       execute: async (args) => {
         const parsed = this.memoryGraph.parseFactTextHeuristic(args.fact || '');
-        const res = this.memoryGraph.ingestFact(parsed);
+        const res = this.writeFact ? await this.writeFact(parsed) : this.memoryGraph.ingestFact(parsed);
+        if (!res?.edge) return { ok: false, pending: res?.pending?.map(e => e.id), error: '待确认或已取消' };
         this.onMemoryMutated?.(res);
         return {
           ok: true,
@@ -100,7 +103,7 @@ export class WebMCPBridge {
           ? { pointer: '/criteria/0/weight', value: 60 }
           : { pointer: '/focus/workMinutes', value: 45 },
       execute: async (args) => {
-        setByPointer(surface.dataModel, args.pointer, args.value);
+        const path = localPath(surface, args.pointer);
         this.engine.applyFrame(
           this.engine.createEnvelope('updateDataModel', surface.id, {
             pointer: args.pointer,
@@ -108,7 +111,7 @@ export class WebMCPBridge {
             origin: 'webmcp_agent_call',
           })
         );
-        this.onSurfaceMutated?.(surface);
+        this.onSurfaceMutated?.(surface, path);
         return {
           ok: true,
           surfaceId: surface.id,
@@ -155,7 +158,7 @@ export class WebMCPBridge {
               origin: 'webmcp_agent_call',
             })
           );
-          this.onSurfaceMutated?.(surface);
+          this.onSurfaceMutated?.(surface, '/options');
           return {
             ok: true,
             optionCount: surface.dataModel.options.length,
@@ -190,7 +193,7 @@ export class WebMCPBridge {
               origin: 'webmcp_agent_call',
             })
           );
-          this.onSurfaceMutated?.(surface);
+          this.onSurfaceMutated?.(surface, `/tasks/${idx}/done`);
           return {
             ok: true,
             task: task.title,
@@ -210,7 +213,7 @@ export class WebMCPBridge {
           name: toolDef.name,
           description: toolDef.description,
           inputSchema: toolDef.inputSchema,
-          execute: toolDef.execute,
+          execute: args => this.invoke(toolDef.name, args),
         });
       } catch {
         // Ignore duplicate registration errors in origin-trial builds
