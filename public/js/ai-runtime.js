@@ -8,6 +8,7 @@
  */
 
 import { A2UI_CATALOG_ID } from './a2ui-engine.js';
+import { budgetAmount, budgetScope } from './memory-graph.js';
 
 export const WEBLLM_MODELS = [
   {
@@ -260,12 +261,17 @@ export class AIRuntime {
   /**
    * Generate A2UI v1.0 frames for a user intent, grounded in active retrieved memories.
    */
-  async generateSurfaceFrames({ intent, retrievedMemories = [], engine }) {
+  async generateSurfaceFrames({ intent, retrievedMemories = [], engine, instant = false }) {
     const t0 = performance.now();
     this.telemetry.lastLlmRawError = null;
     this.telemetry.lastThinkingText = '';
 
-    const citations = retrievedMemories.map((m) => ({
+    const domain = budgetScope(intent);
+    const citations = retrievedMemories.filter(m => m.edge.predicateKey !== 'budget_limit' ||
+      (domain === m.edge.scope && domain !== 'unspecified')).map((m) => ({
+      scope: m.edge.scope,
+      predicateKey: m.edge.predicateKey,
+      value: m.edge.value,
       id: m.edge.id,
       summary: m.edge.summary,
       score: m.score,
@@ -275,7 +281,7 @@ export class AIRuntime {
     const surfaceId = `surf_${Date.now().toString(36)}`;
 
     // Try Neural LLM path if selected & ready
-    if (this.activeGenMode === 'webllm' && this.webllmEngine) {
+    if (!instant && this.activeGenMode === 'webllm' && this.webllmEngine) {
       try {
         const spec = await this.callWebLLMForSurface(intent, citations);
         this.telemetry.lastGenEngine = 'webllm';
@@ -284,7 +290,7 @@ export class AIRuntime {
       } catch (err) {
         this.telemetry.lastLlmRawError = `WebLLM JSON 解析回退：${err?.message || err}`;
       }
-    } else if (this.activeGenMode === 'chrome-ai' && this.chromeSession) {
+    } else if (!instant && this.activeGenMode === 'chrome-ai' && this.chromeSession) {
       try {
         const raw = await this.chromeSession.prompt(this.buildUserPrompt(intent, citations));
         const spec = extractJsonObject(raw);
@@ -296,7 +302,7 @@ export class AIRuntime {
       } catch (err) {
         this.telemetry.lastLlmRawError = `Chrome AI 回退：${err?.message || err}`;
       }
-    } else if (this.activeGenMode === 'api' && this.apiConfig.endpoint && this.apiConfig.model) {
+    } else if (!instant && this.activeGenMode === 'api' && this.apiConfig.endpoint && this.apiConfig.model) {
       try {
         const spec = await this.callApiProxyForJson([
           { role: 'system', content: A2UI_SYSTEM_PROMPT },
@@ -375,6 +381,8 @@ export class AIRuntime {
    * Extract a bi-temporal fact triplet using active LLM (if enabled) or fallback parser.
    */
   async extractFactTriplet(text, memoryGraph) {
+    const local = memoryGraph.parseFactTextHeuristic(text);
+    if (['budget_limit', 'focus_habit'].includes(local.predicateKey)) return local;
     if (this.activeGenMode === 'webllm' && this.webllmEngine) {
       try {
         const reply = await this.webllmEngine.chat.completions.create({
@@ -422,7 +430,7 @@ export class AIRuntime {
         // fallback below
       }
     }
-    return memoryGraph.parseFactTextHeuristic(text);
+    return local;
   }
 
   buildUserPrompt(intent, citations) {
@@ -580,41 +588,17 @@ function extractJsonObject(text) {
 }
 
 function extractBudgetFromText(text, fallback) {
-  const s = String(text || '');
-  // Match only numbers explicitly tied to budget/currency cues, never GPU model numbers like RTX 4060 / 5070
-  const prefixed = s.match(/(?:预算|上限|红线|封顶|控制在|不超过|花销|花费|分配|¥|￥)\s*(?:是|为|约|大概|大约|调到|调整到|提高到|设为|到|至|[:：])?\s*¥?\s*([0-9][0-9,]{2,6})/);
-  if (prefixed) {
-    const n = Number(prefixed[1].replace(/,/g, ''));
-    if (Number.isFinite(n) && n >= 200) return n;
-  }
-  const suffixed = s.match(/([0-9][0-9,]{2,6})\s*(?:元|块|rmb|cny)/i);
-  if (suffixed) {
-    const n = Number(suffixed[1].replace(/,/g, ''));
-    if (Number.isFinite(n) && n >= 200) return n;
-  }
-  return fallback;
+  return budgetAmount(text) ?? fallback;
 }
 
-function findBudgetInCitations(citations, fallback = 6500) {
-  for (const c of citations) {
-    const m = String(c.summary || '').match(/¥\s*([0-9,]{3,7})|([0-9,]{3,7})\s*元/);
-    if (m) {
-      const n = Number((m[1] || m[2]).replace(/,/g, ''));
-      if (Number.isFinite(n) && n >= 500) return n;
-    }
-  }
-  return fallback;
+function findBudgetInCitations(citations, fallback) {
+  const matches = citations.filter(c => c.predicateKey === 'budget_limit' && Number.isFinite(c.value));
+  return matches.length === 1 ? matches[0].value : fallback;
 }
 
 function findFocusMinutesInCitations(citations, fallback = 40) {
-  for (const c of citations) {
-    const m = String(c.summary || '').match(/(\d{2})\s*分钟/);
-    if (m) {
-      const n = Number(m[1]);
-      if (n >= 15 && n <= 90) return n;
-    }
-  }
-  return fallback;
+  const match = citations.find(c => c.predicateKey === 'focus_habit' && c.value > 0 && c.value <= 180);
+  return match?.value ?? fallback;
 }
 
 /**
@@ -624,19 +608,21 @@ function findFocusMinutesInCitations(citations, fallback = 40) {
 function compileIntentSymbolically(intent, citations) {
   const raw = String(intent || '').trim();
   const lower = raw.toLowerCase();
-  const activeBudget = findBudgetInCitations(citations, 6500);
+  const domain = budgetScope(raw);
+  const activeBudget = findBudgetInCitations(citations, domain === 'travel' ? 3000 : 6500);
   const activeFocus = findFocusMinutesInCitations(citations, 40);
   const usesAE2027 = citations.some((c) => /After Effects 2027|AE 2027/i.test(c.summary));
 
   // Scenario 1: Decision / Comparison Matrix (GPU upgrade or arbitrary "对比 A 和 B")
-  if (/(对比|比较|选型|纠结|还是|权衡|gpu|显卡|5070|4060|升级方案)/i.test(raw)) {
+  const explicitSandbox = /预算.*(沙盘|分配)|分配.*预算/.test(raw);
+  if (!explicitSandbox && /(对比|比较|选型|纠结|还是|权衡|gpu|显卡|5070|4060|升级方案)/i.test(raw)) {
     const isGpu = /(gpu|显卡|5070|4060|显存|算力|电脑|硬件)/i.test(raw);
     const budgetCap = extractBudgetFromText(raw, activeBudget);
 
     if (isGpu) {
       return {
         title: '本地 AI × 3D 创作算力升级决策台',
-        subtitle: `已自动带入你当前有效的硬件预算红线 ¥${budgetCap.toLocaleString('zh-CN')}（忽略十月已退位的 ¥4,000 旧记录）`,
+        subtitle: '按预算和评分权重筛选算力方案',
         dataModel: {
           budgetCap,
           criteria: [
@@ -659,7 +645,7 @@ function compileIntentSymbolically(intent, citations) {
               id: 'opt_5070ti',
               name: 'RTX 5070 Ti 16GB 独立桌面方案',
               price: 6299,
-              note: '16GB 显存甜点，正好卡在 ¥6,500 当前预算线内',
+              note: '16GB 显存，需预留机箱和电源空间',
               scores: { vram: 92, render: 94, value: 80, noise: 74 },
               pros: ['16GB VRAM 轻松跑 14B 量化模型 + Blender 重场景', '兼顾未来两年本地多模态 Agent 算力冗余'],
               cons: ['需要桌面机箱/外接底座空间，一次性投入较高'],
@@ -692,7 +678,7 @@ function compileIntentSymbolically(intent, citations) {
             props: {
               badge: 'A2UI v1.0 · 即时生成决策微应用',
               title: '本地 AI × 3D 创作算力升级决策台',
-              description: '无需打开 Excel 或下载比价 App——拖动下方权重与预算红线滑块，排名与图表即时重算，还可随时发指令给这个界面“变形”。',
+              description: '拖动预算和权重，查看哪些方案还在预算内。价格与评分为演示值。',
               tags: ['双时间记忆已注入', 'WebMCP 工具已暴露', '用完可结晶或溶解'],
             },
           },
@@ -703,7 +689,7 @@ function compileIntentSymbolically(intent, citations) {
             span: 'full',
             props: {
               items: [
-                { label: '当前预算红线', '@path': '/budgetCap', format: 'currency', hint: '来自 2026-12-19 记忆' },
+                { label: '当前预算红线', '@path': '/budgetCap', format: 'currency', hint: '超出即淘汰' },
                 { label: '预算内最优解', '@path': '/derived/winnerName', emphasis: true, hint: '随权重实时变化' },
                 { label: '最高加权分', '@path': '/derived/winnerScore', format: 'score', hint: '满分 100' },
               ],
@@ -717,9 +703,9 @@ function compileIntentSymbolically(intent, citations) {
               title: '硬性预算红线（超出即自动标红淘汰）',
               description: '试着往左拖到 ¥5,500 以下，观察最优解如何自动切换',
               '@path': '/budgetCap',
-              min: 1000,
-              max: 10000,
-              step: 250,
+              min: 0,
+              max: Math.max(10000, budgetCap),
+              step: 50,
               prefix: '¥',
               warnAbove: 7000,
             },
@@ -822,7 +808,7 @@ function compileIntentSymbolically(intent, citations) {
   // Scenario 2: Budget Allocator
   if (/(预算|花销|开销|分配|省钱|攒钱|记账|费用|成本)/.test(raw)) {
     const cap = extractBudgetFromText(raw, activeBudget);
-    const isTravel = /(旅行|旅游|出游|周末|机票|酒店|三亚|日本|云南)/.test(raw);
+    const isTravel = domain === 'travel';
     const items = isTravel
       ? [
           { id: 'b1', label: '往返交通与当地出行', amount: Math.round(cap * 0.34), max: cap, step: 100, note: '高铁/机票早鸟弹性' },
@@ -830,16 +816,20 @@ function compileIntentSymbolically(intent, citations) {
           { id: 'b3', label: '在地美食与咖啡', amount: Math.round(cap * 0.18), max: cap, step: 50, note: '不亏待味蕾' },
           { id: 'b4', label: '门票体验与机动预留', amount: Math.round(cap * 0.12), max: cap, step: 50, note: '应对临时灵感' },
         ]
-      : [
+      : domain === 'hardware' ? [
           { id: 'b1', label: '核心算力 / 主力硬件', amount: Math.round(cap * 0.62), max: cap, step: 100, note: '最直接决定上限的部分' },
           { id: 'b2', label: '存储扩展与外设周边', amount: Math.round(cap * 0.16), max: cap, step: 100, note: 'NVMe / 散热 / 线材' },
           { id: 'b3', label: '软件与云端弹性额度', amount: Math.round(cap * 0.1), max: cap, step: 50, note: '按需补齐高峰算力' },
           { id: 'b4', label: '风险缓冲预备金', amount: Math.round(cap * 0.08), max: cap, step: 50, note: '防止临时溢价打乱节奏' },
+        ] : [
+          { id: 'b1', label: '必要支出', amount: Math.round(cap * 0.55), max: cap, step: 1 },
+          { id: 'b2', label: '弹性支出', amount: Math.round(cap * 0.30), max: cap, step: 1 },
+          { id: 'b3', label: '预备金', amount: Math.round(cap * 0.10), max: cap, step: 1 },
         ];
 
     return {
       title: isTravel ? '智能行程预算沙盘' : '动态预算红线沙盘',
-      subtitle: `总预算已锚定 ¥${cap.toLocaleString('zh-CN')}，任意拖动分项滑块即实时检测超支`,
+      subtitle: '调整总额或分项，实时检查余量和超支',
       dataModel: {
         budgetCap: cap,
         budgetItems: items,
@@ -852,7 +842,7 @@ function compileIntentSymbolically(intent, citations) {
           props: {
             badge: 'A2UI v1.0 · 动态预算微应用',
             title: isTravel ? '智能行程预算沙盘' : '动态预算红线沙盘',
-            description: '双向数据绑定 + 超额自动预警。你也可以继续发指令让它追加分项或增加采购核对清单。',
+            description: '调整上限不会改动分项。红色表示超支，可拖动下方分项重新分配。',
             tags: ['超支预警', '记忆预算同步', '实时占比图'],
           },
         },
@@ -877,9 +867,9 @@ function compileIntentSymbolically(intent, citations) {
           props: {
             title: '调节总预算上限',
             '@path': '/budgetCap',
-            min: Math.max(500, Math.round(cap * 0.4)),
-            max: Math.round(cap * 1.8),
-            step: 100,
+            min: 0,
+            max: Math.max(1000, Math.round(cap * 1.8)),
+            step: 50,
             prefix: '¥',
           },
         },
@@ -891,7 +881,7 @@ function compileIntentSymbolically(intent, citations) {
           span: 'full',
           props: {
             actions: [
-              { label: '把最新预算上限写入记忆图谱（自动退位旧预算）', action: 'commitConclusion', primary: true },
+              { label: '记住当前预算上限', action: 'commitConclusion', primary: true },
               { label: '塑形：追加一项采购核对清单', action: 'morphQuick', payload: { instruction: '加一个可执行核对清单' } },
               { label: '结晶为胶囊', action: 'pinCapsule' },
             ],
@@ -903,12 +893,12 @@ function compileIntentSymbolically(intent, citations) {
 
   // Scenario 3: Focus / Pomodoro / Deep Work Dashboard
   if (/(番茄|专注|心流|计时|复盘|今日计划|工作流|效率|自律)/.test(raw)) {
-    const reqMins = Number(raw.match(/(\d{1,2})\s*分钟/)?.[1] || activeFocus);
-    const workMinutes = Math.min(90, Math.max(10, reqMins));
+    const reqMins = Number(raw.match(/(\d{1,3})\s*分钟/)?.[1] || activeFocus);
+    const workMinutes = Math.min(180, Math.max(1, reqMins));
     const breakMinutes = workMinutes >= 35 ? 8 : 5;
     return {
-      title: `${workMinutes} 分钟深潜专注 × 复盘仪表盘`,
-      subtitle: `已读取你 2026-12-10 生效的「${activeFocus} 分钟深潜 + 8 分钟复盘」节拍记忆（而非已退位的 25 分钟旧习惯）`,
+      title: '专注与复盘仪表盘',
+      subtitle: '专注时长可以联动，计时进度和任务各自保留',
       dataModel: {
         focus: {
           workMinutes,
@@ -920,9 +910,9 @@ function compileIntentSymbolically(intent, citations) {
           running: false,
         },
         tasks: [
-          { id: 'f1', title: '锁定本轮唯一核心产出（不切 3 个以上窗口）', detail: '用一句话定义 40 分钟后必须看到的实物', done: false, minutes: workMinutes, priority: 'high' },
+          { id: 'f1', title: '锁定本轮唯一核心产出（不切 3 个以上窗口）', detail: '用一句话定义本轮结束时能交付的成果', done: false, minutes: workMinutes, priority: 'high' },
           { id: 'f2', title: '完成关键小样或核心代码闭环并亲眼验证', detail: '避免只停在“构思”和“语法通过”', done: false, minutes: workMinutes, priority: 'high' },
-          { id: 'f3', title: '8 分钟结构化复盘：记录一条新经验进记忆图谱', detail: '沉淀坑点与下一步，不留悬空尾巴', done: false, minutes: breakMinutes, priority: 'medium' },
+          { id: 'f3', title: '结构化复盘：记录一条新经验进记忆图谱', detail: '沉淀坑点与下一步，不留悬空尾巴', done: false, minutes: breakMinutes, priority: 'medium' },
         ],
       },
       components: [
@@ -932,7 +922,7 @@ function compileIntentSymbolically(intent, citations) {
           span: 'full',
           props: {
             badge: 'A2UI v1.0 · 活体专注仪表盘',
-            title: `${workMinutes} 分钟深潜专注 × 复盘仪表盘`,
+            title: '专注与复盘仪表盘',
             description: '内置真实倒计时器与动态任务进度。你可以随时拖动时长滑块，或在下方直接输入指令把面板改成包含里程碑时间轴的冲刺视图。',
             tags: ['真实计时器', '遵循最新作息记忆', 'WebMCP 可遥控'],
           },
@@ -960,9 +950,9 @@ function compileIntentSymbolically(intent, citations) {
             title: '单轮心流时长调节',
             description: '未启动计时时拖动会同步刷新表盘',
             '@path': '/focus/workMinutes',
-            min: 15,
-            max: 75,
-            step: 5,
+            min: 1,
+            max: 90,
+            step: 1,
             unit: ' 分钟',
           },
         },
@@ -1185,13 +1175,13 @@ function compileIntentSymbolically(intent, citations) {
 function compileMorphSymbolically(surface, instruction, retrievedMemories = []) {
   const raw = String(instruction || '').trim();
   const activeFocus = findFocusMinutesInCitations(
-    retrievedMemories.map((m) => ({ summary: m.edge?.summary || '' })),
+    retrievedMemories.map(m => m.edge),
     40
   );
 
   // 1. Add budget cap slider or budget allocator
   if (/(预算|上限|红线|价格|超支)/.test(raw)) {
-    const cap = extractBudgetFromText(raw, Number(surface.dataModel.budgetCap || 5000));
+    const cap = extractBudgetFromText(raw, Number(surface.dataModel.budgetCap ?? 5000));
     const wantsAllocator = /(分配|沙盘|分项)/.test(raw);
     const upsertComponents = [
       {
@@ -1200,12 +1190,12 @@ function compileMorphSymbolically(surface, instruction, retrievedMemories = []) 
         span: 'full',
         insertAt: 2,
         props: {
-          title: `原位塑形 · 预算红线约束（超过 ¥${cap.toLocaleString('zh-CN')} 标红）`,
+          title: '预算红线约束',
           description: '通过 A2UI patchSurface 热插拔注入，原有滑块与打分状态完全保留',
           '@path': '/budgetCap',
           min: 1000,
           max: Math.max(10000, cap * 2),
-          step: 250,
+          step: 50,
           prefix: '¥',
           warnAbove: cap,
         },
@@ -1263,7 +1253,7 @@ function compileMorphSymbolically(surface, instruction, retrievedMemories = []) 
 
   // 3. Add Focus Timer
   if (/(计时|番茄|倒计时|专注)/.test(raw)) {
-    const mins = Number(raw.match(/(\d{1,2})\s*分钟/)?.[1] || activeFocus);
+    const mins = Number(raw.match(/(\d{1,3})\s*分钟/)?.[1] || activeFocus);
     return {
       morphNote: `原位热插入 ${mins} 分钟专注节拍器`,
       dataMerge: {
@@ -1282,7 +1272,7 @@ function compileMorphSymbolically(surface, instruction, retrievedMemories = []) 
           id: 'c_morph_timer',
           componentType: 'FocusTimer',
           span: 'full',
-          props: { title: `原位塑形 · ${mins} 分钟实时专注节拍器` },
+          props: { title: '实时专注节拍器' },
         },
       ],
     };

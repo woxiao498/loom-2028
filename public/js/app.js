@@ -1,8 +1,9 @@
-import { A2UIEngine, escapeHtml } from './a2ui-engine.js';
-import { BiTemporalMemoryGraph, createSeedMemoryState, ENTITY_TYPES } from './memory-graph.js';
+import { A2UIEngine, escapeHtml, getByPointer, localPath, setByPointer } from './a2ui-engine.js';
+import { BiTemporalMemoryGraph, createSeedMemoryState, ENTITY_TYPES, SCOPE_LABELS, budgetScope } from './memory-graph.js';
 import { MemoryGraphCanvas } from './graph-canvas.js';
 import { AIRuntime, WEBLLM_MODELS } from './ai-runtime.js';
 import { WebMCPBridge } from './webmcp-bridge.js';
+import { MemoryLinks, slotsFor, formatSlot, hardwarePlan } from './memory-links.js';
 
 const LOCAL_STORAGE_KEY = 'loom_2028_state_v1';
 
@@ -27,24 +28,16 @@ class LoomApp {
     this.mcp = new WebMCPBridge({
       engine: this.engine,
       memoryGraph: this.memory,
-      onSurfaceMutated: (surface) => {
-        if (surface.id === this.activeSurfaceId) {
+      writeFact: fact => this.writeFact(fact),
+      onSurfaceMutated: (surface, path) => {
+        if (!/^\/(budgetCap|focus\/(workMinutes|breakMinutes|rounds)|criteria\/\d+\/weight|options\/\d+\/scores\/[^/]+|tasks\/\d+\/done|budgetItems\/\d+\/amount)$/.test(path)) {
           this.renderActiveSurface();
         }
-        this.renderInspector();
-        this.scheduleSave();
       },
-      onMemoryMutated: (res) => {
-        this.refreshMemoryViews();
-        this.showToast(
-          res.supersededEdges.length
-            ? `WebMCP 写入新事实，已自动退位 ${res.supersededEdges.length} 条冲突旧记忆`
-            : 'WebMCP 已写入新记忆节点'
-        );
-        this.scheduleSave();
-      },
+      onMemoryMutated: res => this.afterFact(res),
     });
-
+    this.links = new MemoryLinks(this.engine, this.memory);
+    this.peerId = null;
     this.activeView = 'canvas';
     this.activeSurfaceId = null;
     this.capsules = [];
@@ -73,11 +66,26 @@ class LoomApp {
       this.capsules = [];
     }
 
+    this.connectGraph();
+
     // Re-bind engine callbacks
     this.engine.onWireFrame = () => this.renderWireLog();
-    this.engine.onDataChange = () => {
+    this.engine.onDataChange = (surface, path, value, commit) => {
+      let update = null;
+      try {
+        update = this.links.publish(surface, path, value, commit);
+      } catch (err) {
+        if (commit) this.showToast(err?.message || '联动同步失败');
+      }
+      this.refreshLinkValues();
+      if (!commit) return;
+      if (update) {
+        this.refreshMemoryViews();
+        const { slot, count } = update;
+        this.showToast(slot.label + '已更新为 ' + formatSlot(slot, value) + ' · ' + count + ' 张画布同步');
+      }
       this.mcp.rebuildToolsForSurface(this.getActiveSurface());
-      this.renderWebMCPPanel();
+      this.renderInspector();
       this.scheduleSave();
     };
     this.engine.onAction = (action, payload) => this.handleSurfaceAction(action, payload);
@@ -106,8 +114,10 @@ class LoomApp {
 
     // Open initial live surface if none restored so the user sees 2028 A2UI streaming immediately
     if (this.engine.surfaces.size > 0) {
-      const firstId = [...this.engine.surfaces.keys()][0];
-      this.selectSurface(firstId);
+      const firstId = this.getActiveSurface()?.id || [...this.engine.surfaces.keys()][0];
+      this.selectSurface(firstId, { save: false });
+    } else if (loaded) {
+      this.selectSurface(null, { save: false });
     } else {
       await this.weaveIntent(
         '帮我对比继续用 RTX 4060 Laptop、升级 RTX 5070 Ti 16GB 和二手雷电显卡坞，按显存和预算算权重',
@@ -151,6 +161,16 @@ class LoomApp {
       btnDissolveCurrent: $('btn-dissolve-current'),
       welcomeEmpty: $('welcome-empty'),
       surfaceHost: $('surface-host'),
+      peerHost: $('peer-host'),
+      peerPane: $('peer-pane'),
+      panes: $('canvas-panes'),
+      linkStrip: $('link-strip'),
+      plan: $('plan-check'),
+      equation: $('plan-equation'),
+      result: $('plan-result'),
+      usePrice: $('btn-use-price'),
+      pair: $('btn-pair'),
+      dialog: $('loom-dialog'),
       morphBar: $('morph-bar'),
       morphForm: $('morph-form'),
       morphInput: $('morph-input'),
@@ -260,11 +280,15 @@ class LoomApp {
       setTimeout(() => this.fullGraph?.resize(), 210);
     });
 
-    // Theme toggle
+    // Theme toggle (suppress button transitions for one frame to prevent grey/white flash)
     this.dom.btnToggleTheme.addEventListener('click', () => {
-      const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-      document.documentElement.dataset.theme = next;
+      const root = document.documentElement;
+      root.classList.add('theme-switching');
+      const next = root.dataset.theme === 'dark' ? 'light' : 'dark';
+      root.dataset.theme = next;
       localStorage.setItem('loom_theme', next);
+      void root.offsetHeight;
+      requestAnimationFrame(() => root.classList.remove('theme-switching'));
     });
 
     // Inspector sub-tabs
@@ -307,6 +331,27 @@ class LoomApp {
       });
     });
 
+    this.dom.pair.addEventListener('click', () => this.choosePeer());
+    this.dom.usePrice.addEventListener('click', () => {
+      const plan = hardwarePlan(this.getActiveSurface(), this.engine.surfaces.get(this.peerId));
+      if (!plan) return;
+      this.engine.applyFrame(this.engine.createEnvelope('updateDataModel', plan.budget.id, {
+        pointer: `/budgetItems/${plan.index}/amount`, value: plan.winner.price, origin: 'paired_plan',
+      }));
+      this.showToast('已替换主力硬件金额，其他分项与记忆保持不变');
+    });
+    document.querySelectorAll('[data-jump]').forEach(btn => {
+      btn.addEventListener('click', () => document.getElementById(btn.dataset.jump).scrollIntoView({ block: 'start' }));
+    });
+    document.getElementById('btn-swap').addEventListener('click', () => this.selectSurface(this.peerId));
+    document.getElementById('btn-unpair').addEventListener('click', () => {
+      this.peerId = null;
+      this.renderSurfaceTabs();
+      this.renderPeer();
+      this.renderLinks();
+      this.scheduleSave();
+    });
+
     // Surface Pin & Dissolve
     this.dom.btnPinCurrent.addEventListener('click', () => this.pinActiveSurfaceAsCapsule());
     this.dom.btnDissolveCurrent.addEventListener('click', () => this.dissolveActiveSurface());
@@ -316,8 +361,9 @@ class LoomApp {
       ev.preventDefault();
       const text = this.dom.factIngestInput.value.trim();
       if (!text) return;
-      this.dom.factIngestInput.value = '';
-      await this.ingestNaturalLanguageFact(text);
+      if (await this.ingestNaturalLanguageFact(text) && this.dom.factIngestInput.value.trim() === text) {
+        this.dom.factIngestInput.value = '';
+      }
     });
 
     // Time-travel slider & replay
@@ -400,6 +446,17 @@ class LoomApp {
       try {
         const edited = JSON.parse(this.dom.surfaceJsonTextarea.value);
         if (!Array.isArray(edited.components)) throw new Error('components 必须是数组');
+        for (const [path, ref] of Object.entries(surf.memoryBindings)) {
+          if (edited.dataModel && getByPointer(edited.dataModel, path) !== getByPointer(surf.dataModel, path)) {
+            throw new Error(`${ref} 正在联动，改值请用滑块，或先解除联动`);
+          }
+        }
+        for (const { props } of edited.components) {
+          for (const item of [props, ...(Array.isArray(props?.items) ? props.items : [])]) {
+            localPath(surf, item?.['@path']);
+            localPath(surf, item?.alertPath);
+          }
+        }
         this.engine.applyFrame(
           this.engine.createEnvelope('patchSurface', surf.id, {
             title: edited.title || surf.title,
@@ -412,14 +469,16 @@ class LoomApp {
         this.engine.applyFrame(
           this.engine.createEnvelope('updateComponents', surf.id, { mode: 'replace', components: edited.components })
         );
+        this.links.restore(surf);
         this.renderActiveSurface();
         this.renderSurfaceTabs();
+        this.mcp.rebuildToolsForSurface(surf);
         this.renderInspector();
         this.scheduleSave();
         this.dom.jsonEditorMsg.textContent = '已热更新到画布！';
         this.showToast('A2UI JSON 热更新成功');
       } catch (err) {
-        this.dom.jsonEditorMsg.textContent = `JSON 语法错误：${err.message}`;
+        this.dom.jsonEditorMsg.textContent = `未应用更改 · ${err.message}`;
       }
     });
 
@@ -495,6 +554,9 @@ class LoomApp {
         edges: [],
       });
       this.capsules = [];
+      this.connectGraph();
+      this.peerId = null;
+      for (const id of this.engine.surfaces.keys()) this.engine.stopTimersForSurface(id);
       this.engine.surfaces.clear();
       this.engine.wireLog = [];
       this.activeSurfaceId = null;
@@ -516,6 +578,9 @@ class LoomApp {
       localStorage.removeItem(LOCAL_STORAGE_KEY);
       this.memory = new BiTemporalMemoryGraph(createSeedMemoryState());
       this.capsules = [];
+      this.connectGraph();
+      this.peerId = null;
+      for (const id of this.engine.surfaces.keys()) this.engine.stopTimersForSurface(id);
       this.engine.surfaces.clear();
       this.engine.wireLog = [];
       this.refreshMemoryViews();
@@ -576,8 +641,202 @@ class LoomApp {
     return this.activeSurfaceId ? this.engine.surfaces.get(this.activeSurfaceId) : null;
   }
 
-  selectSurface(surfaceId) {
+  connectGraph() {
+    this.mcp.memoryGraph = this.memory;
+    this.links.graph = this.memory;
+    for (const s of this.engine.surfaces.values()) this.links.restore(s);
+  }
+
+  choose(title, description, choices, actions) {
+    const dialog = this.dom.dialog;
+    if (dialog.open) throw new Error('请先处理当前选择');
+    dialog.querySelector('h2').textContent = title;
+    dialog.querySelector('p').textContent = description;
+    dialog.querySelector('#dialog-choices').innerHTML = choices.map(([id, label, note]) => `
+      <button class="dialog-choice" value="${escapeHtml(id)}">
+        <strong>${escapeHtml(label)}</strong><span>${escapeHtml(note)}</span>
+      </button>`).join('');
+    dialog.querySelector('#dialog-actions').innerHTML = actions.map(([id, label], i) =>
+      `<button class="${i ? 'btn-primary' : 'btn-subtle'} btn-sm" value="${escapeHtml(id)}">${escapeHtml(label)}</button>`
+    ).join('');
+    return new Promise(resolve => {
+      // The native close event is queued. Resolve the specific submit/cancel
+      // immediately so a fast reopen cannot consume the previous response.
+      const finish = event => {
+        event.preventDefault();
+        dialog.onsubmit = dialog.oncancel = null;
+        dialog.close();
+        resolve(event.submitter?.value || 'cancel');
+      };
+      dialog.onsubmit = dialog.oncancel = finish;
+      dialog.showModal();
+    });
+  }
+
+  async writeFact(fact) {
+    const res = this.memory.ingestFact(fact);
+    if (!res.pending) return res;
+    const choice = await this.choose('这条记忆要替代哪一条？', fact.summary,
+      res.pending.map(e => [e.id, e.summary, `替代此记录 · ${SCOPE_LABELS[e.scope] || e.scope} · ${e.validFrom}`]),
+      [['cancel', '取消'], ['keep', '两者并存']]);
+    if (choice === 'cancel') return null;
+    return this.memory.ingestFact(fact, choice === 'keep' ? { coexist: true } : { replaceId: choice });
+  }
+
+  afterFact(res) {
+    if (res.duplicate) return this.showToast('已记住这条事实，没有重复写入');
+    const count = this.links.receive(res.edge);
+    this.refreshLinkValues();
+    this.refreshMemoryViews();
+    this.renderInspector();
+    this.scheduleSave();
+    const retired = res.supersededEdges.length ? ' · 旧记录已退位' : '';
+    this.showToast(`已记住${res.edge.predicate}${retired}${count ? ' · ' + count + ' 张画布同步' : ''}`);
+  }
+
+  mountCopy(frames) {
+    const surfaceId = 'surf_' + crypto.randomUUID();
+    for (const frame of frames) this.engine.applyFrame({ ...frame, surfaceId });
+    const copy = this.engine.surfaces.get(surfaceId);
+    if (copy.dataModel.focus) copy.dataModel.focus.running = false;
+    return surfaceId;
+  }
+
+  async choosePeer() {
+    const primary = this.getActiveSurface();
+    if (!primary) return;
+    const choices = [];
+    const budget = slotsFor(primary).find(t => t.key === 'budget_limit');
+    if (budget && ['hardware', 'travel'].includes(budget.scope) && !primary.dataModel.budgetItems) {
+      choices.push(['sandbox', '配一张' + budget.label + '沙盘', '按当前上限分配开支，试算后可联动']);
+    }
+    choices.push(['copy', '复制当前方案', '保留此刻的数值，独立试另一组参数']);
+    for (const s of this.engine.surfaces.values()) {
+      if (s !== primary) choices.push([s.id, s.title, '已打开 · ' + (s.intent || '微应用')]);
+    }
+    for (const cap of this.capsules) choices.push([cap.id, cap.title, '胶囊快照 · ' + formatLocalDateTime(cap.savedAt)]);
+    const id = await this.choose('与主画布并排', '两边都可以操作。选择同一领域的画布后，还能共享预算或专注时长。', choices, [['cancel', '取消']]);
+    if (id === 'cancel' || primary !== this.getActiveSurface()) return;
+    if (id === 'sandbox') {
+      const intent = `${budget.label}沙盘，上限 ${primary.dataModel.budgetCap} 元`;
+      const frames = await this.runtime.generateSurfaceFrames({ intent, engine: this.engine, instant: true });
+      this.peerId = this.mountCopy(frames);
+    } else if (id === 'copy') {
+      this.peerId = this.mountCopy(this.engine.exportSurfaceBundle(primary.id, { snapshot: true }));
+    } else if (this.engine.surfaces.has(id)) {
+      this.peerId = id;
+    } else {
+      const cap = this.capsules.find(c => c.id === id);
+      if (!cap) return;
+      this.peerId = this.mountCopy(cap.frames);
+    }
+    this.renderPeer();
+    this.renderLinks();
+    this.renderSurfaceTabs();
+    document.getElementById('canvas-scroll').scrollTop = 0;
+    this.scheduleSave();
+  }
+
+  renderPeer() {
+    const peer = this.engine.surfaces.get(this.peerId);
+    this.dom.peerPane.hidden = !peer;
+    this.dom.panes.classList.toggle('is-paired', !!peer);
+    if (peer) this.engine.renderSurface(peer.id, this.dom.peerHost);
+    else this.engine.unmount(this.dom.peerHost);
+  }
+
+  renderLinks() {
+    const { linkStrip } = this.dom;
+    const groups = new Map();
+    const peer = this.engine.surfaces.get(this.peerId);
+    for (const s of [this.getActiveSurface(), peer].filter(Boolean)) {
+      for (const slot of slotsFor(s)) {
+        if (!groups.has(slot.ref)) groups.set(slot.ref, { slot, surfaces: [] });
+        groups.get(slot.ref).surfaces.push(s);
+      }
+    }
+    linkStrip.hidden = !groups.size;
+    linkStrip.replaceChildren();
+    this.linkReadouts = [];
+    for (const { slot, surfaces } of groups.values()) {
+      const allLinked = surfaces.every(s => s.memoryBindings[slot.path] === slot.ref);
+      const count = this.links.subscribers(slot).length;
+      const group = document.createElement('div');
+      group.className = 'link-group' + (allLinked ? ' linked' : '');
+      group.title = slot.ref;
+      const values = document.createElement('span');
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'link-btn';
+      toggle.dataset.link = slot.ref;
+      toggle.textContent = allLinked ? `解除联动（${count} 张已连）` : surfaces.length === 2 ? '联动两张画布' : '联动记忆';
+      toggle.addEventListener('click', async () => {
+        try {
+          if (allLinked) {
+            for (const s of surfaces) this.links.unlink(s, slot);
+            this.showToast('已解除当前画布联动，保留最后一次数值');
+          } else {
+            const value = this.links.initialValue(surfaces[0], slot);
+            const confirmed = await this.choose('联动' + slot.label,
+              `当前${surfaces.length} 张画布将采用 ${formatSlot(slot, value)}。以后拖动会同步预览，松手时写入记忆，也会更新其他已联动的画布。收起并排后仍会联动。`,
+              [], [['cancel', '取消'], ['link', '确认联动']]);
+            if (confirmed !== 'link') return;
+            this.links.link(surfaces, slot);
+            this.showToast('已联动' + slot.label + ' · ' + this.links.subscribers(slot).length + ' 张画布');
+          }
+          this.dom.jsonLiveEditor.hidden = true;
+          this.renderActiveSurface();
+          this.mcp.rebuildToolsForSurface(this.getActiveSurface());
+          this.renderInspector();
+          this.scheduleSave();
+        } catch (err) {
+          this.showToast(err.message);
+        }
+      });
+      group.append(values, toggle);
+      linkStrip.append(group);
+      this.linkReadouts.push(() => {
+        const labels = surfaces.map(s => {
+          const side = peer ? (s === peer ? 'B ' : 'A ') : '';
+          const state = s.memoryBindings[slot.path] === slot.ref ? '已联动' : '试算';
+          return `${side}${state} ${formatSlot(slot, getByPointer(s.dataModel, slot.path))}`;
+        });
+        const next = allLinked && surfaces.length === 2
+          ? `${slot.label}  ·  A ⇄ B 已联动  ${formatSlot(slot, getByPointer(surfaces[0].dataModel, slot.path))}`
+          : slot.label + '  ·  ' + labels.join('   /   ');
+        if (values.textContent !== next) values.textContent = next;
+      });
+    }
+    this.refreshLinkValues();
+  }
+
+  refreshLinkValues() {
+    for (const update of this.linkReadouts || []) update();
+    const { plan, equation, result, usePrice } = this.dom;
+    const estimate = hardwarePlan(this.getActiveSurface(), this.engine.surfaces.get(this.peerId));
+    if (plan.hidden !== !estimate) plan.hidden = !estimate;
+    if (!estimate) return;
+    const { budget, index, winner, extras, total, remaining } = estimate;
+    const side = budget.id === this.activeSurfaceId ? 'A' : 'B';
+    const price = n => '¥' + Math.abs(n).toLocaleString('zh-CN');
+    const formula = `首选 ${price(winner.price)} ＋ ${side} 配套 ${price(extras)} ＝ ${price(total)}`;
+    const verdict = `按 ${side} 预算${remaining < 0 ? '还差' : '还剩'} ${price(remaining)}`;
+    const applied = budget.dataModel.budgetItems[index].amount === winner.price;
+    const label = applied ? '已代入首选价' : `代入 ${side} 试算`;
+    if (equation.textContent !== formula) equation.textContent = formula;
+    if (equation.title !== winner.name) equation.title = winner.name;
+    if (result.textContent !== verdict) result.textContent = verdict;
+    result.classList.toggle('shortfall', remaining < 0);
+    if (usePrice.disabled !== applied) usePrice.disabled = applied;
+    if (usePrice.textContent !== label) usePrice.textContent = label;
+  }
+
+  selectSurface(surfaceId, { save = true } = {}) {
+    if (surfaceId && surfaceId === this.peerId) this.peerId = this.activeSurfaceId;
     this.activeSurfaceId = surfaceId;
+    document.getElementById('canvas-scroll').scrollTop = 0;
+    this.dom.jsonLiveEditor.hidden = true;
+    if (save) this.scheduleSave();
     this.renderSurfaceTabs();
     this.renderActiveSurface();
     this.mcp.rebuildToolsForSurface(this.getActiveSurface());
@@ -612,6 +871,8 @@ class LoomApp {
 
       const surfaceId = frames[0]?.surfaceId;
       this.activeSurfaceId = surfaceId;
+      this.peerId = null;
+      this.dom.jsonLiveEditor.hidden = true;
 
       await this.engine.streamFrames(
         frames,
@@ -634,7 +895,8 @@ class LoomApp {
             : this.runtime.telemetry.lastGenEngine === 'api'
               ? '外接大模型'
               : '极速神经符号引擎';
-        this.showToast(`已通过「${engineName}」织出微应用，引用 ${hits.length} 条有效记忆`);
+        const cited = this.engine.surfaces.get(surfaceId)?.memoryCitations.length || 0;
+        this.showToast(`已通过「${engineName}」织出微应用，引用 ${cited} 条有效记忆`);
       }
     } catch (err) {
       this.showToast(`织境失败：${err?.message || err}`);
@@ -644,8 +906,7 @@ class LoomApp {
     }
   }
 
-  async morphActiveSurface(instruction) {
-    const surface = this.getActiveSurface();
+  async morphActiveSurface(instruction, surface = this.getActiveSurface()) {
     if (!surface) return;
     try {
       const hits = await this.retrieveMemoriesWithEmbeddings(instruction, { topK: 3 });
@@ -655,10 +916,21 @@ class LoomApp {
         engine: this.engine,
         retrievedMemories: hits,
       });
+      const merge = patchFrame.payload?.dataMerge;
+      for (const path of Object.keys(surface.memoryBindings)) {
+        const next = getByPointer(merge, path);
+        const current = getByPointer(surface.dataModel, path);
+        if (next !== undefined && next !== current) {
+          setByPointer(merge, path, current);
+          if (path === '/focus/workMinutes') merge.focus = { ...surface.dataModel.focus };
+          patchFrame.payload.morphNote = '已调整组件，联动值保留。改值请用滑块或先解除联动';
+        }
+      }
       this.engine.applyFrame(patchFrame, { record: true });
+      this.links.restore(surface);
       this.renderActiveSurface();
       this.renderSurfaceTabs();
-      this.mcp.rebuildToolsForSurface(surface);
+      this.mcp.rebuildToolsForSurface(this.getActiveSurface());
       this.renderInspector();
       this.scheduleSave();
       this.showToast(`原位变形完成（v${surface.version}）：${patchFrame.payload?.morphNote || instruction}`);
@@ -675,17 +947,10 @@ class LoomApp {
         const res = await this.runtime.embedTexts([parsed.summary || text]);
         embedding = res?.vectors?.[0] || null;
       }
-      const res = this.memory.ingestFact({ ...parsed, embedding });
-      this.refreshMemoryViews();
-      this.mcp.rebuildToolsForSurface(this.getActiveSurface());
-      this.renderInspector();
-      this.scheduleSave();
-
-      if (res.supersededEdges.length) {
-        this.showToast(`已写入新记忆，并自动退位 ${res.supersededEdges.length} 条旧事实（保留历史可回溯）`);
-      } else {
-        this.showToast(`已写入双时间记忆图谱：${res.edge.predicate} → ${res.object.label}`);
-      }
+      const res = await this.writeFact({ ...parsed, embedding });
+      if (!res) return false;
+      this.afterFact(res);
+      return true;
     } catch (err) {
       this.showToast(`写入记忆失败：${err?.message || err}`);
     }
@@ -708,12 +973,12 @@ class LoomApp {
     }
 
     if (action === 'pinCapsule') {
-      this.pinActiveSurfaceAsCapsule();
+      this.pinActiveSurfaceAsCapsule(surface);
       return;
     }
 
     if (action === 'morphQuick' && payload.instruction) {
-      await this.morphActiveSurface(payload.instruction);
+      await this.morphActiveSurface(payload.instruction, surface);
       return;
     }
 
@@ -721,9 +986,15 @@ class LoomApp {
       const d = surface.dataModel || {};
       let factText = '';
       if (d.derived?.winnerName) {
-        factText = `在「${surface.title}」中决定采用方案：${d.derived.winnerName}（当前预算红线 ¥${Number(d.budgetCap || 6500).toLocaleString('zh-CN')}）`;
+        if (d.derived.winnerIndex < 0) return this.showToast('尚无可选方案，请先调整预算或权重');
+        const summary = '在「' + surface.title + '」中决定采用方案：' + d.derived.winnerName;
+        const res = await this.writeFact({ summary, predicateKey: 'decision', predicate: '采用方案',
+          objectLabel: d.derived.winnerName, scope: budgetScope(surface.intent) });
+        if (res) this.afterFact(res);
+        return;
       } else if (Array.isArray(d.budgetItems)) {
-        factText = `硬件升级预算上限调整为 ${Number(d.budgetCap || 6500)} 元（已分配 ¥${Number(d.derived?.allocated || 0)}）`;
+        const scope = budgetScope(surface.intent);
+        factText = (scope === 'unspecified' ? '' : SCOPE_LABELS[scope]) + '预算上限调整为 ' + d.budgetCap + ' 元';
       } else if (d.focus?.workMinutes) {
         factText = `当前专注节拍更新为 ${d.focus.workMinutes} 分钟深潜 + ${d.focus.breakMinutes || 8} 分钟复盘`;
       } else {
@@ -733,10 +1004,9 @@ class LoomApp {
     }
   }
 
-  pinActiveSurfaceAsCapsule() {
-    const surface = this.getActiveSurface();
+  pinActiveSurfaceAsCapsule(surface = this.getActiveSurface()) {
     if (!surface) return;
-    const bundle = this.engine.exportSurfaceBundle(surface.id);
+    const bundle = this.engine.exportSurfaceBundle(surface.id, { snapshot: true });
     const capsule = {
       id: `cap_${Date.now().toString(36)}`,
       title: surface.title,
@@ -759,7 +1029,9 @@ class LoomApp {
     const title = surface.title;
     this.engine.applyFrame(this.engine.createEnvelope('deleteSurface', surface.id, {}), { record: true });
     const remaining = [...this.engine.surfaces.keys()];
-    this.activeSurfaceId = remaining[0] || null;
+    this.activeSurfaceId = this.peerId || remaining[0] || null;
+    this.peerId = null;
+    this.dom.jsonLiveEditor.hidden = true;
     this.renderSurfaceTabs();
     this.renderActiveSurface();
     this.mcp.rebuildToolsForSurface(this.getActiveSurface());
@@ -770,6 +1042,8 @@ class LoomApp {
 
   renderSurfaceTabs() {
     const surfaces = [...this.engine.surfaces.values()];
+    this.dom.pair.disabled = !surfaces.length;
+    this.dom.pair.textContent = this.peerId ? '更换并排' : '并排试算';
     if (!surfaces.length) {
       this.dom.surfaceTabs.innerHTML = '<span class="hint-micro">暂无开启的微应用</span>';
       this.dom.btnPinCurrent.disabled = true;
@@ -781,7 +1055,8 @@ class LoomApp {
     this.dom.surfaceTabs.innerHTML = surfaces
       .map(
         (s) => `
-        <button type="button" class="surface-tab ${s.id === this.activeSurfaceId ? 'is-active' : ''}" data-select-surface="${escapeHtml(s.id)}" title="${escapeHtml(s.title)} (v${s.version})">
+        <button type="button" class="surface-tab ${s.id === this.activeSurfaceId ? 'is-active' : s.id === this.peerId ? 'is-peer' : ''}" data-select-surface="${escapeHtml(s.id)}" title="${escapeHtml(s.title)} (v${s.version})">
+          ${this.peerId && s.id === this.activeSurfaceId ? 'A' : s.id === this.peerId ? 'B' : ''}
           <span class="surface-tab-title">${escapeHtml(s.title)}</span>
           <span class="tabular muted">v${s.version}</span>
         </button>
@@ -796,9 +1071,11 @@ class LoomApp {
 
   renderActiveSurface() {
     const surface = this.getActiveSurface();
+    this.renderPeer();
+    this.renderLinks();
     if (!surface) {
       this.dom.welcomeEmpty.hidden = false;
-      this.dom.surfaceHost.innerHTML = '';
+      this.engine.unmount(this.dom.surfaceHost);
       this.dom.morphBar.hidden = true;
       return;
     }
@@ -896,7 +1173,7 @@ class LoomApp {
   showGraphDetailForEdge(edge) {
     const src = this.memory.entities.get(edge.source)?.label || edge.source;
     const tgt = this.memory.entities.get(edge.target)?.label || edge.target;
-    const isSup = edge.viewStatus === 'superseded' || edge.status === 'superseded';
+    const isSup = (edge.viewStatus ?? edge.status) === 'superseded';
     const nextEdge = edge.supersededBy ? this.memory.edges.find((e) => e.id === edge.supersededBy) : null;
 
     this.selectedMemoryForDetail = edge.summary;
@@ -905,6 +1182,7 @@ class LoomApp {
     this.dom.detailTitle.textContent = `${src} → ${edge.predicate} → ${tgt}`;
     this.dom.detailSummary.textContent = edge.summary;
     this.dom.detailMeta.innerHTML = `
+      <dt>领域</dt><dd>${escapeHtml(SCOPE_LABELS[edge.scope] || edge.scope)}</dd>
       <dt>现实生效</dt><dd>${escapeHtml(edge.validFrom)}</dd>
       <dt>退位时间</dt><dd>${escapeHtml(edge.validUntil || '至今有效')}</dd>
       <dt>系统习得</dt><dd>${escapeHtml(formatLocalDateTime(edge.ingestedAt))}</dd>
@@ -963,16 +1241,9 @@ class LoomApp {
       btn.addEventListener('click', async () => {
         const cap = this.capsules.find((c) => c.id === btn.dataset.mountCapsule);
         if (!cap?.frames) return;
-        const freshId = `surf_${Date.now().toString(36)}`;
-        const cloned = cap.frames.map((f) => ({ ...f, surfaceId: freshId }));
         this.switchView('canvas');
-        this.activeSurfaceId = freshId;
-        await this.engine.streamFrames(cloned, () => {
-          this.renderSurfaceTabs();
-          this.renderActiveSurface();
-        }, 65);
-        this.mcp.rebuildToolsForSurface(this.getActiveSurface());
-        this.renderInspector();
+        this.peerId = null;
+        this.selectSurface(this.mountCopy(cap.frames));
         this.showToast(`已从胶囊库重新挂载「${cap.title}」`);
       });
     });
@@ -1320,6 +1591,19 @@ class LoomApp {
         }
       }
     }
+    this.activeSurfaceId = this.engine.surfaces.has(state.activeSurfaceId) ? state.activeSurfaceId : null;
+    this.peerId = this.activeSurfaceId && this.engine.surfaces.has(state.peerId) && state.peerId !== this.activeSurfaceId ? state.peerId : null;
+    for (const s of this.engine.surfaces.values()) {
+      if (s.dataModel.focus) s.dataModel.focus.running = false;
+      // Remove only the v1 demo's fixed budget claims. A changed cap can
+      // invalidate them, while real user notes must survive the upgrade.
+      const gpu = s.dataModel.options?.find?.(o => o.id === 'opt_5070ti');
+      if (gpu?.note === '16GB 显存甜点，正好卡在 ¥6,500 当前预算线内') {
+        gpu.note = '16GB 显存，需预留机箱和电源空间';
+        const kpi = s.components.find(c => c.id === 'c_kpi')?.props?.items?.[0];
+        if (kpi?.hint === '来自 2026-12-19 记忆') kpi.hint = '超出即淘汰';
+      }
+    }
   }
 
   scheduleSave() {
@@ -1337,6 +1621,8 @@ class LoomApp {
       savedAt: new Date().toISOString(),
       memory: this.memory.serialize(),
       capsules: this.capsules,
+      activeSurfaceId: this.activeSurfaceId,
+      peerId: this.peerId,
       surfaceBundles,
     };
 
@@ -1367,12 +1653,12 @@ class LoomApp {
     const el = document.createElement('div');
     el.className = 'toast';
     el.textContent = message;
-    this.dom.toastStack.appendChild(el);
+    this.dom.toastStack.replaceChildren(el);
     setTimeout(() => {
       el.style.opacity = '0';
       el.style.transition = 'opacity 220ms ease';
       setTimeout(() => el.remove(), 240);
-    }, 3400);
+    }, 2200);
   }
 }
 

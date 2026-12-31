@@ -1,12 +1,14 @@
 {
   "name": "loom-2028",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Local-first Malleable Cognitive OS combining A2UI v1.0 Generative UI, Bi-Temporal Memory Graph, WebGPU On-Device AI, and WebMCP.",
   "type": "module",
   "main": "server.mjs",
   "scripts": {
     "start": "node server.mjs",
-    "check": "node --check server.mjs && node --check public/js/app.js && node --check public/js/a2ui-engine.js && node --check public/js/ai-runtime.js && node --check public/js/memory-graph.js && node --check public/js/graph-canvas.js && node --check public/js/webmcp-bridge.js && node --check public/js/embedding-worker.js"
+    "test": "node --test tests/loom.test.mjs",
+    "test:browser": "node tests/browser.mjs",
+    "check": "node --check server.mjs && node --check public/js/app.js && node --check public/js/a2ui-engine.js && node --check public/js/ai-runtime.js && node --check public/js/memory-graph.js && node --check public/js/memory-links.js && node --check public/js/graph-canvas.js && node --check public/js/webmcp-bridge.js && node --check public/js/embedding-worker.js"
   },
   "engines": {
     "node": ">=20.0.0"

@@ -4,9 +4,20 @@
 >
 > A local-first **Malleable Cognitive OS** previewing the 2028 AI software paradigm: **A2UI v1.0 Generative UI** × **Bi-Temporal Memory Graph** × **Browser WebGPU Local AI** × **WebMCP**.
 
-🌐 **在线直接体验（无需安装，打开即用）：[https://woxiao498.github.io/loom-2028/](https://woxiao498.github.io/loom-2028/)**
+🌐 **在线直接体验 v2.0（无需安装，打开即用）：[https://woxiao498.github.io/loom-2028/](https://woxiao498.github.io/loom-2028/)**
 
-![织境 · Loom 2028 预览](docs/preview.png)
+![算力决策台与预算沙盘并排，预览包含配套支出的总成本](docs/paired.png)
+
+## v2.0 · 两张画布一起算
+
+1. 打开「算力决策」，选「并排试算」→「配一张硬件预算沙盘」。也可以复制当前方案，或选已打开的应用和已存胶囊。两张画布默认独立，新副本不会继承联动。
+2. 点「联动两张画布」。确认框显示即将采用的数值，优先读取同领域的有效记忆，没有时沿用已联动画布或当前画布的值。拖动任一侧实时预览，松手后数值发生变化才写一条记忆。权重、分项、任务和倒计时进度保持独立。
+3. 核对顶部的合计与缺口。「代入 B 试算」用首选方案价格替换 B 的主力硬件分项，保留配套开支。计算只用于内置硬件模板，示例价格和评分仅供演示。
+4. 「收起并排」保留另一张应用和已有联动。「解除联动」使当前显示的对应画布保留最后的值，其他订阅者仍可联动。「存为胶囊」保存独立快照。刷新后恢复工作区的主副画布和订阅，计时器以暂停状态恢复。
+
+**记忆边界**　试着先记「周末旅游预算 3000 元」，再记「硬件升级预算上限调到 5800 元」。两条分别生效。单说「预算改为 4200 元」时，选择要替代的旧记录、两者并存或取消。历史按日期查询，同日多次改动可从退位记录追溯。v1 存档按原文补充领域，不改判此前已退位的记录。
+
+**开发接口**　工作区的 `createSurface.payload.memoryBindings` 将本地字段映射到记忆，例如 `{"/budgetCap":"@mem/hardware/budget"}`。另有 `@mem/travel/budget` 和 `@mem/focus/workMinutes` 等。只有明确联动后，组件 `@path` 和 WebMCP 指针才可访问对应别名。JSON 编辑器和原位改造保留联动值，修改共享数值请用滑块或 WebMCP。自定义领域由规则识别，无法确定领域时不自动联动。
 
 ---
 
@@ -31,9 +42,9 @@
 
 ## 快速开始
 
-### 方式一：浏览器直接在线用（推荐）
+### 方式一：浏览器直接在线用
 直接访问 **[https://woxiao498.github.io/loom-2028/](https://woxiao498.github.io/loom-2028/)**（推荐新版 Chrome / Edge 以获得完整 WebGPU 硬件加速）。
-- 数据自动保存在你自己的浏览器本地 `localStorage`，不上传任何服务器。
+- 工作区保存在浏览器 `localStorage`。启用外接模型后，生成请求可能向所配置的服务发送意图和相关记忆。
 - 进入「胶囊库」点击「清空为空白大脑」即可清除内置的 3 个月演示记忆，开始记录属于你自己的个人工作台。
 
 ### 方式二：本地运行完整版（Node.js 零依赖，带磁盘 JSON 持久化与无 CORS API 代理）
@@ -54,13 +65,21 @@ node server.mjs
 
 ---
 
+## 回归验证
+
+[v2.0 实测结果与设计取舍](docs/v2-verification.md)
+
+- `npm run check` 检查脚本语法，`npm test` 用 Node 内置测试运行图谱、评分与联动用例。
+- `npm run test:browser` 复用已有的 Playwright 和 Chromium，可通过环境变量 `LOOM_PLAYWRIGHT` 指向已有模块目录。应用运行和 Node 测试均无需安装它。浏览器测试从 `public/` 拦截加载静态文件，在内存中模拟本地状态接口，不启动服务器或读写个人存档。
+
 ## 目录结构
 
 ```text
 loom-2028/
 ├── server.mjs                    # Node.js 零依赖静态服务、磁盘持久化与 LLM 代理
 ├── 启动织境2028.bat               # Windows 一键双击启动器
-├── docs/preview.png              # 界面预览图
+├── docs/paired.png               # v2.0 并排工作区实测截图
+├── tests/                        # Node 用例与可选浏览器回归
 └── public/
     ├── index.html                # 聚焦式工作台主结构
     ├── styles.css                # 晨曦工作台 / 暗室石墨双主题设计系统
@@ -69,6 +88,7 @@ loom-2028/
         ├── ai-runtime.js         # 三轨运行时（极速编译器 / WebLLM / Chrome AI / API）
         ├── embedding-worker.js   # Transformers.js v3.8 WebGPU/WASM 独立向量 Worker
         ├── memory-graph.js       # 双时间认知记忆图谱、冲突自动退位与混合检索器
+        ├── memory-links.js       # 跨画布记忆订阅与硬件方案核算
         ├── graph-canvas.js       # HiDPI 物理力导向图谱画布（含时间旅行切片）
         ├── webmcp-bridge.js      # WebMCP 工具自动编译、原生探测与实时试调器
         └── app.js                # 应用状态编排与双端持久化协调

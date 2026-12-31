@@ -26,6 +26,32 @@ export function deepClone(obj) {
   return obj === undefined ? undefined : JSON.parse(JSON.stringify(obj));
 }
 
+export function localPath(surface, pointer) {
+  if (!String(pointer).startsWith('@mem/')) return pointer;
+  const match = Object.entries(surface.memoryBindings || {}).find(([, ref]) => ref === pointer);
+  if (!match) throw new Error('请先联动对应记忆 ' + pointer);
+  return match[0];
+}
+
+export function validBoundValue(path, value) {
+  if (!Number.isFinite(value)) return false;
+  if (path === '/focus/workMinutes') return Number.isInteger(value) && value >= 1 && value <= 180;
+  return path === '/budgetCap' && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
+}
+
+// Rewrite only declarative bindings. Free text, actions and user data stay intact.
+export function projectBindings(components, bindings, linked) {
+  for (const { props } of components) {
+    for (const item of [props, ...(Array.isArray(props?.items) ? props.items : [])]) {
+      for (const key of ['@path', 'alertPath']) {
+        for (const [path, ref] of Object.entries(bindings)) {
+          if (item?.[key] === (linked ? path : ref)) item[key] = linked ? ref : path;
+        }
+      }
+    }
+  }
+}
+
 export function getByPointer(root, pointer) {
   if (!pointer || pointer === '/') return root;
   const clean = String(pointer).replace(/^@/, '').replace(/^\//, '');
@@ -33,7 +59,7 @@ export function getByPointer(root, pointer) {
   const parts = clean.split('/');
   let cur = root;
   for (const part of parts) {
-    if (cur == null || typeof cur !== 'object') return undefined;
+    if (cur == null || typeof cur !== 'object' || !Object.hasOwn(cur, part)) return undefined;
     cur = cur[part];
   }
   return cur;
@@ -43,6 +69,7 @@ export function setByPointer(root, pointer, value) {
   const clean = String(pointer).replace(/^@/, '').replace(/^\//, '');
   if (!clean) return;
   const parts = clean.split('/');
+  if (parts.some(k => ['__proto__', 'constructor', 'prototype'].includes(k))) throw new Error('无效绑定路径');
   let cur = root;
   for (let i = 0; i < parts.length - 1; i++) {
     const key = parts[i];
@@ -79,39 +106,35 @@ export function recomputeDerivedData(surface) {
 
   // 1. Decision Matrix weighted scoring
   if (Array.isArray(data.criteria) && Array.isArray(data.options)) {
-    const totalWeight = data.criteria.reduce((sum, c) => sum + Number(c.weight || 0), 0) || 1;
-    let bestOption = null;
+    const totalWeight = data.criteria.reduce((sum, c) => sum + Number(c.weight || 0), 0);
     for (const opt of data.options) {
       let weightedSum = 0;
       for (const c of data.criteria) {
         const raw = Number(opt.scores?.[c.id] ?? 0);
-        weightedSum += raw * (Number(c.weight || 0) / totalWeight);
+        weightedSum += raw * (Number(c.weight || 0) / (totalWeight || 1));
       }
       opt.computedScore = Math.round(weightedSum * 10) / 10;
       // Optional budget cap penalty if user morphed a budget limit
-      if (data.budgetCap && typeof opt.price === 'number') {
+      if (data.budgetCap != null && typeof opt.price === 'number') {
         opt.overBudget = opt.price > Number(data.budgetCap);
       } else {
         opt.overBudget = false;
       }
-      if (!bestOption || opt.computedScore > bestOption.computedScore) {
-        bestOption = opt;
-      }
     }
-    const eligible = data.options.filter((o) => !o.overBudget);
-    const topPick = (eligible.length ? eligible : data.options).reduce(
-      (a, b) => (b.computedScore > a.computedScore ? b : a),
-      data.options[0]
-    );
+    const eligible = data.options.filter(o => !o.overBudget);
+    const topPick = totalWeight > 0
+      ? eligible.reduce((a, b) => (!a || b.computedScore > a.computedScore ? b : a), null)
+      : null;
     data.derived = data.derived || {};
-    data.derived.winnerName = topPick?.name || '—';
-    data.derived.winnerScore = topPick?.computedScore ?? 0;
+    data.derived.winnerIndex = data.options.indexOf(topPick);
+    data.derived.winnerName = topPick?.name || (totalWeight ? '暂无预算内方案' : '请设置权重');
+    data.derived.winnerScore = topPick?.computedScore ?? null;
     data.derived.totalWeight = Math.round(totalWeight);
     data.derived.chartBars = data.options.map((o) => ({
       label: o.name,
       value: o.computedScore,
       max: 100,
-      highlight: o.id === topPick?.id,
+      highlight: o === topPick,
       alert: Boolean(o.overBudget),
       meta: typeof o.price === 'number' ? `¥${o.price.toLocaleString('zh-CN')}` : (o.badge || ''),
     }));
@@ -125,7 +148,7 @@ export function recomputeDerivedData(surface) {
     data.derived = data.derived || {};
     data.derived.allocated = allocated;
     data.derived.remaining = remaining;
-    data.derived.utilizationPct = cap > 0 ? Math.round((allocated / cap) * 100) : 0;
+    data.derived.utilizationPct = cap > 0 ? Math.round((allocated / cap) * 100) : null;
     data.derived.overBudget = remaining < 0;
     data.derived.budgetBars = data.budgetItems.map((item) => ({
       label: item.label,
@@ -182,6 +205,7 @@ export class A2UIEngine {
     this.surfaces = new Map();
     this.wireLog = [];
     this.timers = new Map();
+    this.views = new Map();
     this.onWireFrame = null;
     this.onDataChange = null;
     this.onAction = null;
@@ -219,6 +243,7 @@ export class A2UIEngine {
         updatedAt: frame.timestamp || new Date().toISOString(),
         version: 1,
         ephemeral: payload?.ephemeral !== false,
+        memoryBindings: deepClone(payload?.memoryBindings || {}),
         memoryCitations: Array.isArray(payload?.memoryCitations) ? deepClone(payload.memoryCitations) : [],
         components: Array.isArray(payload?.components) ? deepClone(payload.components) : [],
         dataModel: deepClone(payload?.dataModel || {}),
@@ -235,7 +260,10 @@ export class A2UIEngine {
 
     if (messageType === 'updateDataModel') {
       if (payload?.pointer) {
-        setByPointer(surface.dataModel, payload.pointer, deepClone(payload.value));
+        const pointer = localPath(surface, payload.pointer);
+        this.setValue(surface, pointer, deepClone(payload.value));
+        if (record) this.onDataChange?.(surface, pointer, payload.value, true);
+        return surface;
       } else if (payload?.merge) {
         surface.dataModel = deepMerge(surface.dataModel, payload.merge);
       } else if (payload?.data) {
@@ -302,6 +330,7 @@ export class A2UIEngine {
 
     if (messageType === 'deleteSurface') {
       this.stopTimersForSurface(surfaceId);
+      this.views.delete(surfaceId);
       this.surfaces.delete(surfaceId);
       return null;
     }
@@ -334,9 +363,13 @@ export class A2UIEngine {
     }
   }
 
-  exportSurfaceBundle(surfaceId) {
+  exportSurfaceBundle(surfaceId, { snapshot = false } = {}) {
     const surface = this.surfaces.get(surfaceId);
     if (!surface) return null;
+    const data = deepClone(surface.dataModel);
+    if (data.focus) data.focus.running = false;
+    const components = deepClone(surface.components);
+    if (snapshot) projectBindings(components, surface.memoryBindings, false);
     return [
       this.createEnvelope('createSurface', surface.id, {
         '@catalogId': surface.catalogId,
@@ -344,17 +377,51 @@ export class A2UIEngine {
         subtitle: surface.subtitle,
         intent: surface.intent,
         ephemeral: surface.ephemeral,
-        memoryCitations: surface.memoryCitations,
+        memoryCitations: deepClone(surface.memoryCitations),
+        memoryBindings: snapshot ? {} : { ...surface.memoryBindings },
         engineSource: surface.engineSource,
       }),
       this.createEnvelope('updateDataModel', surface.id, {
-        data: surface.dataModel,
+        data,
       }),
       this.createEnvelope('updateComponents', surface.id, {
         mode: 'replace',
-        components: surface.components,
+        components,
       }),
     ];
+  }
+
+  setValue(surface, pointer, value) {
+    const data = surface.dataModel;
+    if (surface.memoryBindings[pointer] && !validBoundValue(pointer, value)) {
+      throw new Error('联动值超出范围');
+    }
+    const changed = getByPointer(data, pointer) !== value;
+    setByPointer(data, pointer, value);
+    const focus = data.focus;
+    if (changed && focus && !focus.running && pointer === (focus.phase === 'break' ? '/focus/breakMinutes' : '/focus/workMinutes')) {
+      focus.remainingSec = value * 60;
+      focus.phaseSeconds = focus.remainingSec;
+    }
+    surface.updatedAt = new Date().toISOString();
+    recomputeDerivedData(surface);
+    this.refreshValues(surface);
+  }
+
+  refreshValues(surface) {
+    const view = this.views.get(surface.id);
+    if (!view || view.queued) return;
+    view.queued = true;
+    requestAnimationFrame(() => {
+      view.queued = false;
+      if (view === this.views.get(surface.id) && view.grid.isConnected) view.refresh();
+    });
+  }
+
+  unmount(containerEl) {
+    const id = containerEl.firstElementChild?.dataset.surfaceId;
+    if (this.views.get(id)?.grid === containerEl.firstElementChild) this.views.delete(id);
+    containerEl.replaceChildren();
   }
 
   renderSurface(surfaceId, containerEl) {
@@ -368,13 +435,19 @@ export class A2UIEngine {
       htmlParts.push(this.renderComponent(surface, comp));
     }
 
+    this.unmount(containerEl);
     containerEl.innerHTML = `<div class="a2ui-surface-grid" data-surface-id="${escapeHtml(surface.id)}">${htmlParts.join('')}</div>`;
+    const grid = containerEl.firstElementChild;
+    const refresh = bindReadouts(surface, grid);
+    this.views.set(surfaceId, { grid, refresh });
+    refresh();
     this.bindSurfaceEvents(surface, containerEl);
   }
 
   renderComponent(surface, comp) {
     const { id, componentType, props = {}, span = 'full' } = comp;
     const data = surface.dataModel;
+    const read = path => getByPointer(data, localPath(surface, path));
     const spanClass = span === 'half' ? 'a2ui-span-half' : 'a2ui-span-full';
     const wrap = (inner, extraClass = '') =>
       `<section class="a2ui-block ${spanClass} ${extraClass}" data-comp-id="${escapeHtml(id)}" data-comp-type="${escapeHtml(componentType)}">${inner}</section>`;
@@ -410,7 +483,7 @@ export class A2UIEngine {
           <details class="a2ui-mem-disclosure">
             <summary class="a2ui-mem-summary">
               <span class="dot-active"></span>
-              <span class="mem-summary-lead">已参考 <strong>${citations.length}</strong> 条最新记忆</span>
+              <span class="mem-summary-lead">生成时参考 <strong>${citations.length}</strong> 条记忆</span>
               <span class="mem-summary-preview">${escapeHtml(preview)}</span>
               <span class="mem-summary-toggle">查看出处 ▾</span>
             </summary>
@@ -432,9 +505,9 @@ export class A2UIEngine {
         return wrap(`
           <div class="a2ui-kpi-strip" style="--kpi-cols:${Math.min(4, Math.max(2, items.length))}">
             ${items.map((item) => {
-              const rawVal = item['@path'] ? getByPointer(data, item['@path']) : item.value;
+              const rawVal = item['@path'] ? read(item['@path']) : item.value;
               const formatted = formatKpiValue(rawVal, item.format, item.unit);
-              const alertVal = item.alertPath ? Boolean(getByPointer(data, item.alertPath)) : false;
+              const alertVal = item.alertPath ? Boolean(read(item.alertPath)) : false;
               return `
                 <div class="a2ui-kpi-card ${alertVal ? 'is-alert' : ''} ${item.emphasis ? 'is-emphasis' : ''}">
                   <div class="a2ui-kpi-label">${escapeHtml(item.label)}</div>
@@ -449,10 +522,13 @@ export class A2UIEngine {
 
       case 'SliderControl': {
         const pointer = props['@path'] || '/value';
-        const val = Number(getByPointer(data, pointer) ?? props.defaultValue ?? 50);
-        const min = Number(props.min ?? 0);
-        const max = Number(props.max ?? 100);
-        const step = Number(props.step ?? 1);
+        const val = Number(read(pointer) ?? props.defaultValue ?? 50);
+        const path = localPath(surface, pointer);
+        const budget = surface.memoryBindings[path] && path === '/budgetCap';
+        const minutes = surface.memoryBindings[path] && path === '/focus/workMinutes';
+        const min = budget ? 0 : minutes ? 1 : Number(props.min ?? 0);
+        const max = budget ? Math.max(10000, Math.ceil(val / 1000) * 1000) : minutes ? Math.max(90, val) : Number(props.max ?? 100);
+        const step = budget ? 50 : minutes ? 1 : Number(props.step ?? 1);
         const unit = props.unit || '';
         const prefix = props.prefix || '';
         const warnAbove = props.warnAbove != null ? Number(props.warnAbove) : null;
@@ -469,6 +545,7 @@ export class A2UIEngine {
             <input
               type="range"
               class="a2ui-range"
+              aria-label="${escapeHtml(props.title || '动态参数控制')}"
               data-bind-path="${escapeHtml(pointer)}"
               min="${min}"
               max="${max}"
@@ -491,7 +568,7 @@ export class A2UIEngine {
           <div class="a2ui-card-head">
             <div>
               <h3 class="a2ui-card-title">${escapeHtml(props.title || '多维加权决策矩阵')}</h3>
-              <p class="a2ui-card-sub">拖动权重滑块或微调单项评分，总分与推荐结论实时重算</p>
+              <p class="a2ui-card-sub">权重按比例折算，无需凑满 100。修改评分可实时重算。</p>
             </div>
             <span class="a2ui-pill-accent">首选：${escapeHtml(bestName || '—')}</span>
           </div>
@@ -500,7 +577,7 @@ export class A2UIEngine {
               <label class="a2ui-weight-item">
                 <div class="a2ui-weight-row">
                   <span>${escapeHtml(c.label)}</span>
-                  <strong class="tabular">${Math.round(Number(c.weight || 0))}%</strong>
+                  <strong class="tabular">${Math.round(Number(c.weight || 0))}</strong>
                 </div>
                 <input
                   type="range"
@@ -530,7 +607,7 @@ export class A2UIEngine {
                     <td>
                       <div class="opt-name-cell">
                         <strong>${escapeHtml(opt.name)}</strong>
-                        ${opt.overBudget ? '<span class="badge-danger">超预算</span>' : (opt.name === bestName ? '<span class="badge-win">最优解</span>' : '')}
+                        <span hidden></span>
                       </div>
                       ${opt.note ? `<div class="opt-note">${escapeHtml(opt.note)}</div>` : ''}
                     </td>
@@ -539,6 +616,7 @@ export class A2UIEngine {
                         <input
                           type="number"
                           class="a2ui-cell-input tabular"
+                          aria-label="${escapeHtml(opt.name)} · ${escapeHtml(c.label)}"
                           min="0"
                           max="100"
                           value="${Number(opt.scores?.[c.id] ?? 0)}"
@@ -557,7 +635,7 @@ export class A2UIEngine {
       }
 
       case 'BarChart': {
-        const bars = props['@path'] ? getByPointer(data, props['@path']) : (props.bars || []);
+        const bars = props['@path'] ? read(props['@path']) : (props.bars || []);
         const list = Array.isArray(bars) ? bars : [];
         return wrap(`
           <div class="a2ui-card-head">
@@ -575,7 +653,7 @@ export class A2UIEngine {
                   <div class="a2ui-bar-meta">
                     <span class="a2ui-bar-label">${escapeHtml(b.label)}</span>
                     <span class="a2ui-bar-val tabular">
-                      ${b.meta ? `<span class="muted">${escapeHtml(b.meta)} · </span>` : ''}
+                      ${b.meta ? `<span class="muted">${escapeHtml(b.meta)} · </span>` : '<span class="muted"></span>'}
                       <strong>${typeof b.value === 'number' ? (b.value % 1 === 0 ? b.value.toLocaleString('zh-CN') : b.value.toFixed(1)) : escapeHtml(b.value)}</strong>
                     </span>
                   </div>
@@ -618,10 +696,7 @@ export class A2UIEngine {
           `;
         }).join('');
         const polys = options.slice(0, 4).map((opt, idx) => {
-          const pts = criteria.map((c, i) => {
-            const val = Math.max(0, Math.min(100, Number(opt.scores?.[c.id] ?? 0))) / 100;
-            return pt(i, val).map((v) => v.toFixed(1)).join(',');
-          }).join(' ');
+          const pts = radarPoints(criteria, opt);
           const col = colors[idx % colors.length];
           return `<polygon points="${pts}" fill="${col}" fill-opacity="0.14" stroke="${col}" stroke-width="2" />`;
         }).join('');
@@ -681,6 +756,7 @@ export class A2UIEngine {
                 <input
                   type="range"
                   class="a2ui-range"
+                  aria-label="${escapeHtml(item.label)}"
                   data-bind-path="/budgetItems/${idx}/amount"
                   min="0"
                   max="${Math.max(cap, Number(item.max || cap))}"
@@ -714,7 +790,7 @@ export class A2UIEngine {
                   <span class="check-title">${escapeHtml(t.title)}</span>
                   ${t.detail ? `<span class="check-detail">${escapeHtml(t.detail)}</span>` : ''}
                 </span>
-                ${t.minutes ? `<span class="check-meta tabular">${t.minutes}m</span>` : ''}
+                  ${t.minutes ? `<span class="check-meta tabular">${escapeHtml(t.minutes)}m</span>` : ''}
                 ${t.priority ? `<span class="priority-pill p-${escapeHtml(t.priority)}">${t.priority === 'high' ? '高优' : t.priority === 'medium' ? '常规' : '可选'}</span>` : ''}
               </label>
             `).join('')}
@@ -786,7 +862,7 @@ export class A2UIEngine {
       }
 
       case 'ComparisonCards': {
-        const cards = props['@path'] ? getByPointer(data, props['@path']) : (props.cards || []);
+        const cards = props['@path'] ? read(props['@path']) : (props.cards || []);
         const list = Array.isArray(cards) ? cards : [];
         return wrap(`
           <div class="a2ui-card-head">
@@ -820,7 +896,7 @@ export class A2UIEngine {
 
       case 'Callout': {
         const tone = props.tone || 'info';
-        const body = props['@path'] ? getByPointer(data, props['@path']) : props.text;
+        const body = props['@path'] ? read(props['@path']) : props.text;
         return wrap(`
           <div class="a2ui-callout tone-${escapeHtml(tone)}">
             ${props.title ? `<div class="callout-title">${escapeHtml(props.title)}</div>` : ''}
@@ -851,47 +927,30 @@ export class A2UIEngine {
   }
 
   bindSurfaceEvents(surface, containerEl) {
-    // 1. Sliders & number inputs
-    containerEl.querySelectorAll('[data-bind-path]').forEach((input) => {
-      const handler = (ev) => {
-        const pointer = ev.target.dataset.bindPath;
-        const num = Number(ev.target.value);
-        const val = Number.isNaN(num) ? ev.target.value : num;
-        setByPointer(surface.dataModel, pointer, val);
-        // Sync focus timer if work/break duration changed
-        if (pointer === '/focus/workMinutes' && surface.dataModel.focus && !surface.dataModel.focus.running) {
-          surface.dataModel.focus.remainingSec = val * 60;
+    // Input is a live preview. Only change commits history, wire log and storage.
+    containerEl.querySelectorAll('[data-bind-path], [data-bind-checkbox]').forEach(input => {
+      const update = event => {
+        const pointer = localPath(surface, input.dataset.bindPath || input.dataset.bindCheckbox);
+        let value = input.type === 'checkbox' ? input.checked : input.valueAsNumber;
+        if (input.type !== 'checkbox' && !Number.isFinite(value)) {
+          input.value = getByPointer(surface.dataModel, pointer);
+          return;
         }
-        recomputeDerivedData(surface);
-        this.onWireFrame?.(
-          this.createEnvelope('updateDataModel', surface.id, { pointer, value: val, origin: 'user_direct_manipulation' })
-        );
-        this.onDataChange?.(surface, pointer, val);
-        // Re-render smoothly while preserving focus on number inputs
-        if (ev.type === 'change' || ev.target.type === 'range') {
-          this.renderSurface(surface.id, containerEl);
+        if (input.type === 'number') {
+          value = Math.min(+input.max, Math.max(+input.min, value));
+          input.value = value;
+        }
+        if (event.type === 'input') {
+          this.setValue(surface, pointer, value);
+          this.onDataChange?.(surface, pointer, value, false);
+        } else {
+          this.applyFrame(this.createEnvelope('updateDataModel', surface.id, {
+            pointer: surface.memoryBindings[pointer] || pointer, value, origin: 'user_direct_manipulation',
+          }));
         }
       };
-      if (input.type === 'range') {
-        input.addEventListener('input', handler);
-      } else {
-        input.addEventListener('change', handler);
-      }
-    });
-
-    // 2. Checkboxes
-    containerEl.querySelectorAll('[data-bind-checkbox]').forEach((cb) => {
-      cb.addEventListener('change', (ev) => {
-        const pointer = ev.target.dataset.bindCheckbox;
-        const val = Boolean(ev.target.checked);
-        setByPointer(surface.dataModel, pointer, val);
-        recomputeDerivedData(surface);
-        this.onWireFrame?.(
-          this.createEnvelope('updateDataModel', surface.id, { pointer, value: val, origin: 'user_direct_manipulation' })
-        );
-        this.onDataChange?.(surface, pointer, val);
-        this.renderSurface(surface.id, containerEl);
-      });
+      if (input.type === 'range') input.addEventListener('input', update);
+      input.addEventListener('change', update);
     });
 
     // 3. Inline task add
@@ -913,7 +972,7 @@ export class A2UIEngine {
         this.onWireFrame?.(
           this.createEnvelope('updateDataModel', surface.id, { pointer: '/tasks', value: surface.dataModel.tasks })
         );
-        this.onDataChange?.(surface, '/tasks', surface.dataModel.tasks);
+        this.onDataChange?.(surface, '/tasks', surface.dataModel.tasks, true);
         this.renderSurface(surface.id, containerEl);
       });
     });
@@ -925,13 +984,9 @@ export class A2UIEngine {
         const item = surface.dataModel.milestones?.[idx];
         if (!item) return;
         const next = item.status === 'pending' ? 'active' : item.status === 'active' ? 'done' : 'pending';
-        item.status = next;
-        recomputeDerivedData(surface);
-        this.onWireFrame?.(
-          this.createEnvelope('updateDataModel', surface.id, { pointer: `/milestones/${idx}/status`, value: next })
-        );
-        this.onDataChange?.(surface, `/milestones/${idx}/status`, next);
-        this.renderSurface(surface.id, containerEl);
+        this.applyFrame(this.createEnvelope('updateDataModel', surface.id, {
+          pointer: '/milestones/' + idx + '/status', value: next,
+        }));
       });
     });
 
@@ -950,8 +1005,10 @@ export class A2UIEngine {
             this.timers.delete(key);
           } else {
             focus.running = true;
+            focus.phaseSeconds ??= (focus.phase === 'break' ? focus.breakMinutes : focus.workMinutes) * 60;
             const interval = setInterval(() => {
-              if (!this.surfaces.has(surface.id)) {
+              const focus = surface.dataModel.focus;
+              if (!this.surfaces.has(surface.id) || !focus?.running) {
                 clearInterval(interval);
                 this.timers.delete(key);
                 return;
@@ -968,13 +1025,9 @@ export class A2UIEngine {
                   focus.currentRound = Math.min((focus.rounds || 3), (focus.currentRound || 1) + 1);
                   focus.remainingSec = (focus.workMinutes || 30) * 60;
                 }
+                focus.phaseSeconds = focus.remainingSec;
               }
-              const clockEl = containerEl.querySelector('[data-timer-display]');
-              if (clockEl) {
-                const mm = String(Math.floor(focus.remainingSec / 60)).padStart(2, '0');
-                const ss = String(focus.remainingSec % 60).padStart(2, '0');
-                clockEl.textContent = `${mm}:${ss}`;
-              }
+              this.refreshValues(surface);
             }, 1000);
             this.timers.set(key, { interval });
           }
@@ -988,8 +1041,9 @@ export class A2UIEngine {
           focus.phase = focus.phase === 'work' ? 'break' : 'work';
           focus.remainingSec = (focus.phase === 'break' ? focus.breakMinutes : focus.workMinutes) * 60;
         }
-        this.onDataChange?.(surface, '/focus', focus);
-        this.renderSurface(surface.id, containerEl);
+        if (action !== 'toggle') focus.phaseSeconds = focus.remainingSec;
+        this.onDataChange?.(surface, '/focus', focus, true);
+        this.refreshValues(surface);
       });
     });
 
@@ -1008,10 +1062,215 @@ export class A2UIEngine {
         } catch {
           payload = {};
         }
-        this.onAction?.(btn.dataset.surfaceAction, { surfaceId: surface.id, ...payload });
+        this.onAction?.(btn.dataset.surfaceAction, { ...payload, surfaceId: surface.id });
       });
     });
   }
+}
+
+// Compile DOM references once per structural render. No HTML parsing or selector
+// walks on input, and no writes to unchanged values (including a running clock).
+function bindReadouts(surface, grid) {
+  const updates = [];
+  const read = path => getByPointer(surface.dataModel, localPath(surface, path));
+  const text = (el, value) => {
+    if (el && el.textContent !== String(value)) el.textContent = value;
+  };
+  const width = (el, pct) => {
+    const next = `${pct}%`;
+    if (el.style.width !== next) el.style.width = next;
+  };
+  const money = n => `¥${Number(n).toLocaleString('zh-CN')}`;
+  for (const block of grid.children) {
+    const comp = surface.components.find(c => String(c.id ?? '') === block.dataset.compId && c.componentType === block.dataset.compType);
+    const props = comp?.props || {};
+    const one = selector => block.querySelector(selector);
+    const each = (selector, bind) => block.querySelectorAll(selector).forEach((node, i) => {
+      updates.push(bind(node, i));
+    });
+    each('[data-bind-path]', input => {
+      const path = input.dataset.bindPath;
+      return () => {
+        const value = read(path);
+        if (value == null || input.valueAsNumber === value || (input.type === 'number' && input === document.activeElement)) return;
+        if (input.type === 'range') {
+          if (value < +input.min) input.min = value;
+          if (value > +input.max) input.max = value;
+          if (input.step !== 'any' && (value - Number(input.min)) % Number(input.step)) {
+            input.step = Number.isInteger(value) ? '1' : '0.01';
+          }
+        }
+        input.value = value;
+      };
+    });
+    switch (comp?.componentType) {
+      case 'KpiStrip':
+        each('.a2ui-kpi-card', (card, i) => {
+          const item = props.items[i];
+          const output = card.querySelector('.a2ui-kpi-value');
+          return () => {
+            const val = item['@path'] ? read(item['@path']) : item.value;
+            text(output, formatKpiValue(val, item.format, item.unit));
+            card.classList.toggle('is-alert', Boolean(item.alertPath && read(item.alertPath)));
+          };
+        });
+        break;
+      case 'SliderControl': {
+        const output = one('.a2ui-slider-readout');
+        const input = one('input');
+        const bounds = one('.a2ui-slider-bounds');
+        const format = val => `${props.prefix || ''}${Number(val).toLocaleString('zh-CN')}${props.unit || ''}`;
+        updates.push(() => {
+          const val = read(input.dataset.bindPath) ?? props.defaultValue ?? 50;
+          text(output, format(val));
+          text(bounds.firstElementChild, format(input.min));
+          text(bounds.lastElementChild, format(input.max));
+          output.classList.toggle('is-alert', props.warnAbove != null && val > props.warnAbove);
+        });
+        break;
+      }
+      case 'DecisionMatrix': {
+        const best = one('.a2ui-pill-accent');
+        updates.push(d => text(best, d.derived?.winnerIndex >= 0 ? '首选：' + d.derived.winnerName : d.derived?.winnerName || '—'));
+        each('.a2ui-weight-row strong', (el, i) => d => text(el, Math.round(d.criteria[i].weight || 0)));
+        each('tbody tr', (row, i) => {
+          const score = row.querySelector('.score-cell');
+          const badge = row.querySelector('.opt-name-cell span');
+          return d => {
+            const o = d.options[i];
+            const win = d.derived?.winnerIndex === i;
+            text(score, Number(o.computedScore ?? 0).toFixed(1));
+            row.classList.toggle('is-winner', win);
+            row.classList.toggle('is-over-budget', !!o.overBudget);
+            const hidden = !win && !o.overBudget;
+            if (badge.hidden !== hidden) badge.hidden = hidden;
+            badge.classList.toggle('badge-win', win);
+            badge.classList.toggle('badge-danger', !!o.overBudget);
+            text(badge, win ? '最优解' : o.overBudget ? '超预算' : '');
+          };
+        });
+        break;
+      }
+      case 'BarChart':
+        each('.a2ui-bar-row', (row, i) => {
+          const meta = row.querySelector('.muted');
+          const value = row.querySelector('strong');
+          const fill = row.querySelector('.a2ui-bar-fill');
+          return () => {
+            const b = (props['@path'] ? read(props['@path']) : props.bars)?.[i];
+            if (!b) return;
+            text(meta, b.meta ? b.meta + ' · ' : '');
+            text(value, typeof b.value === 'number' ? b.value.toLocaleString('zh-CN', { maximumFractionDigits: 1 }) : b.value);
+            width(fill, Math.max(0, Math.min(100, Math.round(b.value / (b.max || 100) * 100))));
+            fill.classList.toggle('is-highlight', !!b.highlight);
+            fill.classList.toggle('is-alert', !!b.alert);
+          };
+        });
+        break;
+      case 'ComparisonCards':
+        each('.a2ui-mini-card', (card, i) => {
+          const score = card.querySelector('.score-pill');
+          return () => {
+            const c = (props['@path'] ? read(props['@path']) : props.cards)?.[i];
+            if (!c) return;
+            card.classList.toggle('is-alert', !!c.overBudget);
+            if (score) text(score, Number(c.computedScore).toFixed(1) + ' 分');
+          };
+        });
+        break;
+      case 'RadarChart':
+        each('.legend-item strong', (el, i) => d => text(el, d.options[i].computedScore.toFixed(1)));
+        each('polygon:not(.radar-ring)', (poly, i) => d => {
+          const pts = radarPoints(d.criteria, d.options[i]);
+          if (poly.getAttribute('points') !== pts) poly.setAttribute('points', pts);
+        });
+        break;
+      case 'BudgetAllocator': {
+        const badge = one('.a2ui-card-head > span');
+        const fill = one('.a2ui-budget-fill');
+        updates.push(({ derived: d }) => {
+          if (d?.remaining == null) return;
+          text(badge, (d.overBudget ? '超支 ' : '余量 ') + money(Math.abs(d.remaining)));
+          badge.classList.toggle('badge-danger', d.overBudget);
+          badge.classList.toggle('badge-win', !d.overBudget);
+          fill.classList.toggle('is-alert', d.overBudget);
+          width(fill, Math.min(100, d.utilizationPct ?? (d.allocated > 0 ? 100 : 0)));
+        });
+        each('.a2ui-budget-row', (row, i) => {
+          const amount = row.querySelector('strong');
+          const input = row.querySelector('input');
+          return d => {
+            const item = d.budgetItems[i];
+            text(amount, money(item.amount));
+            const max = Math.max(d.budgetCap ?? 5000, item.max || 0, item.amount, 1);
+            if (+input.max !== max) input.max = max;
+          };
+        });
+        break;
+      }
+      case 'Checklist': {
+        const label = one('.a2ui-pill-neutral');
+        const fill = one('.a2ui-progress-thin div');
+        updates.push(({ derived: d }) => {
+          if (d?.tasksDone == null) return;
+          text(label, `${d.tasksDone}/${d.tasksTotal} (${d.tasksPct}%)`);
+          width(fill, d.tasksPct);
+        });
+        each('[data-bind-checkbox]', (cb, i) => d => {
+          const done = !!d.tasks[i].done;
+          if (cb.checked !== done) cb.checked = done;
+          cb.parentElement.classList.toggle('is-done', done);
+        });
+        break;
+      }
+      case 'Timeline': {
+        const pct = one('.a2ui-pill-neutral');
+        updates.push(d => text(pct, (d.derived?.milestonePct ?? 0) + '% 完成'));
+        each('.tl-status-btn', (btn, i) => {
+          const item = btn.closest('.a2ui-tl-item');
+          return d => {
+            const status = d.milestones[i].status;
+            for (const state of ['pending', 'active', 'done']) item.classList.toggle('status-' + state, state === status);
+            text(btn, status === 'done' ? '已完成' : status === 'active' ? '进行中' : '待开始');
+          };
+        });
+        break;
+      }
+      case 'FocusTimer': {
+        const clock = one('[data-timer-display]');
+        const summary = one('.a2ui-card-sub');
+        const duration = one('.a2ui-pill-accent');
+        const fill = one('.a2ui-timer-ring-bar div');
+        const toggle = one('[data-timer-action="toggle"]');
+        updates.push(({ focus: f }) => {
+          if (!f) return;
+          const rest = f.phase === 'break';
+          const seconds = Math.max(0, f.remainingSec ?? f.workMinutes * 60);
+          const total = f.phaseSeconds || (rest ? f.breakMinutes : f.workMinutes) * 60 || 1;
+          text(clock, [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':'));
+          text(summary, `当前轮次：第 ${f.currentRound || 1} / ${f.rounds || 3} 轮 · ${rest ? '短暂休整' : '深度专注'}`);
+          text(duration, `${f.workMinutes}m / ${f.breakMinutes}m`);
+          width(fill, Math.min(100, Math.max(0, (1 - seconds / total) * 100)).toFixed(1));
+          text(toggle, f.running ? '暂停计时' : '开始专注');
+        });
+        break;
+      }
+      case 'Callout': {
+        const body = one('.callout-body');
+        if (props['@path']) updates.push(() => text(body, read(props['@path']) ?? ''));
+        break;
+      }
+    }
+  }
+  return () => { for (const update of updates) update(surface.dataModel); };
+}
+
+function radarPoints(criteria, option) {
+  return criteria.map((c, i) => {
+    const radius = Math.max(0, Math.min(100, Number(option.scores?.[c.id] ?? 0))) * 0.92;
+    const angle = Math.PI * 2 * i / criteria.length - Math.PI / 2;
+    return [(150 + Math.cos(angle) * radius).toFixed(1), (136 + Math.sin(angle) * radius).toFixed(1)].join(',');
+  }).join(' ');
 }
 
 function formatKpiValue(val, format, unit = '') {

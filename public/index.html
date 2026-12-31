@@ -86,7 +86,7 @@
 
         <div class="rail-section">
           <div class="rail-head">
-            <span class="rail-title">快录事实（冲突自动退位）</span>
+            <span class="rail-title">快录事实 · 模糊冲突先确认</span>
           </div>
           <form class="fact-ingest-form" id="fact-ingest-form">
             <textarea
@@ -124,11 +124,18 @@
           <div class="surface-strip" id="surface-strip">
             <div class="surface-tabs" id="surface-tabs"></div>
             <div class="surface-actions">
+              <button type="button" class="btn-subtle btn-sm" id="btn-pair" aria-haspopup="dialog">并排试算</button>
               <button type="button" class="btn-ghost btn-sm" id="btn-pin-current" title="将当前微应用保存到胶囊库">存为胶囊</button>
               <button type="button" class="btn-ghost btn-sm is-danger" id="btn-dissolve-current" title="关闭并销毁当前临时微应用">用完即焚</button>
             </div>
           </div>
 
+          <div class="link-strip" id="link-strip" hidden></div>
+          <div class="plan-check" id="plan-check" hidden>
+            <span id="plan-equation"></span>
+            <strong id="plan-result"></strong>
+            <button class="link-btn" type="button" id="btn-use-price"></button>
+          </div>
           <div class="canvas-scroll" id="canvas-scroll">
             <!-- Empty Landing -->
             <div class="welcome-empty" id="welcome-empty" hidden>
@@ -140,7 +147,24 @@
             </div>
 
             <!-- Live A2UI Surface Mount -->
-            <div class="surface-host" id="surface-host"></div>
+            <div class="canvas-panes" id="canvas-panes">
+              <section class="canvas-pane" aria-label="主画布">
+                <div class="pane-head">
+                  <strong>A · 主画布</strong><span>原位改造作用于此</span>
+                  <button class="link-btn jump-pane" type="button" data-jump="peer-pane">去 B ↓</button>
+                </div>
+                <div class="surface-host" id="surface-host"></div>
+              </section>
+              <section class="canvas-pane" id="peer-pane" aria-label="并排画布" hidden>
+                <div class="pane-head">
+                  <strong>B · 并排画布</strong>
+                  <button class="link-btn jump-pane" type="button" data-jump="canvas-panes">去 A ↑</button>
+                  <button type="button" class="link-btn" id="btn-swap">设为主画布</button>
+                  <button type="button" class="link-btn" id="btn-unpair">收起并排</button>
+                </div>
+                <div class="surface-host" id="peer-host"></div>
+              </section>
+            </div>
 
             <!-- Clean, Single-Line In-Place Morph Bar -->
             <div class="morph-bar" id="morph-bar" hidden>
@@ -180,7 +204,7 @@
                 <span class="presets-caption">试试：</span>
                 <button type="button" class="intent-chip" data-intent="帮我对比继续用 RTX 4060 Laptop、升级 RTX 5070 Ti 16GB 和二手雷电显卡坞，按显存和预算算权重">算力决策</button>
                 <button type="button" class="intent-chip" data-intent="把这周准备做的 Blender 3D 战斗短片拆成里程碑和风险清单">短片排期</button>
-                <button type="button" class="intent-chip" data-intent="规划我的 6500 元硬件与创作预算分配">预算沙盘</button>
+                <button type="button" class="intent-chip" data-intent="规划我的硬件与创作预算分配">预算沙盘</button>
                 <button type="button" class="intent-chip" data-intent="给我搭一个贴合我当前习惯的专注工作流和复盘仪表盘">专注计时</button>
                 <button type="button" class="intent-chip" data-intent="对比去云南大理、去北海道和去新疆伊犁秋游，怎么选最划算">旅行对比</button>
               </div>
@@ -413,6 +437,14 @@
     </div>
   </div>
 
+  <dialog class="loom-dialog" id="loom-dialog" aria-labelledby="dialog-title">
+    <form method="dialog">
+      <div class="dialog-head"><h2 id="dialog-title"></h2><button class="icon-close" value="cancel" aria-label="取消">×</button></div>
+      <p id="dialog-description"></p>
+      <div id="dialog-choices"></div>
+      <div class="dialog-actions" id="dialog-actions"></div>
+    </form>
+  </dialog>
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
 
   <script type="module" src="./js/app.js"></script>
